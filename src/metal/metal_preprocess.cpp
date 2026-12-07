@@ -753,32 +753,33 @@ static std::vector<std::string_view> splitParams(std::string_view params) {
 } // namespace
 
 static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
-  std::string s = cleanTokensForMSL(flatSrc);
+  const std::string s = cleanTokensForMSL(flatSrc);
+  const std::string_view sv(s);
   std::vector<TopItem> items;
   StringViewSet pointerTypedefs;
 
-  size_t i = 0, n = s.size();
+  size_t i = 0, n = sv.size();
   while (i < n) {
-    while (i < n && std::isspace((unsigned char)s[i])) ++i;
+    while (i < n && std::isspace(static_cast<unsigned char>(sv[i]))) ++i;
     if (i >= n) break;
 
-    if (s[i] == '#') {
-      size_t start = i;
-      while (i < n && s[i] != '\n') ++i;
+    if (sv[i] == '#') {
+      const size_t start = i;
+      while (i < n && sv[i] != '\n') ++i;
       if (i < n) ++i;
-      items.push_back({TopItem::RAW, s.substr(start, i - start), {}, {}, {}, {}, 0});
+      items.push_back({TopItem::RAW, sv.substr(start, i - start), {}, {}, {}, {}, 0});
       continue;
     }
 
-    size_t stmtStart = i;
+    const size_t stmtStart = i;
     int braceDepth = 0, parenDepth = 0;
-    size_t topOpenBrace = std::string::npos, topCloseBrace = std::string::npos;
+    size_t topOpenBrace = std::string_view::npos, topCloseBrace = std::string_view::npos;
 
     while (i < n) {
-      char c = s[i];
+      const char c = sv[i];
       if (c == '"') {
         ++i;
-        while (i < n && s[i] != '"') { if (s[i] == '\\') ++i; ++i; }
+        while (i < n && sv[i] != '"') { if (sv[i] == '\\') ++i; ++i; }
         if (i < n) ++i;
         continue;
       }
@@ -792,12 +793,8 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
         if (braceDepth == 0) {
           topCloseBrace = i;
           size_t k = i + 1;
-          while (k < n && std::isspace((unsigned char)s[k])) ++k;
-          if (k < n && s[k] == ';') {
-            i = k + 1;
-          } else {
-            ++i;
-          }
+          while (k < n && std::isspace(static_cast<unsigned char>(sv[k]))) ++k;
+          i = (k < n && sv[k] == ';') ? (k + 1) : (i + 1);
           break;
         }
       } else if (c == ';' && braceDepth == 0 && parenDepth == 0) {
@@ -807,35 +804,33 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
       ++i;
     }
 
-    std::string_view chunk(s.data() + stmtStart, i - stmtStart);
+    const std::string_view chunk = sv.substr(stmtStart, i - stmtStart);
 
-    // Check if function/kernel definition (has `{` preceded by `)`)
-    if (topOpenBrace != std::string::npos && topCloseBrace != std::string::npos) {
+    if (topOpenBrace != std::string_view::npos && topCloseBrace != std::string_view::npos) {
       size_t back = topOpenBrace;
-      while (back > stmtStart && std::isspace((unsigned char)s[back - 1])) --back;
-      if (back > stmtStart && s[back - 1] == ')') {
-        size_t closeP = back - 1;
+      while (back > stmtStart && std::isspace(static_cast<unsigned char>(sv[back - 1]))) --back;
+      if (back > stmtStart && sv[back - 1] == ')') {
+        const size_t closeP = back - 1;
         int pd = 1;
         size_t openP = closeP;
         while (openP > stmtStart && pd > 0) {
           --openP;
-          if (s[openP] == ')') ++pd;
-          else if (s[openP] == '(') --pd;
+          if (sv[openP] == ')') ++pd;
+          else if (sv[openP] == '(') --pd;
         }
         if (pd == 0) {
           size_t nameEnd = openP;
-          while (nameEnd > stmtStart && std::isspace((unsigned char)s[nameEnd - 1])) --nameEnd;
+          while (nameEnd > stmtStart && std::isspace(static_cast<unsigned char>(sv[nameEnd - 1]))) --nameEnd;
           size_t nameStart = nameEnd;
-          while (nameStart > stmtStart && isIdentChar(s[nameStart - 1])) --nameStart;
+          while (nameStart > stmtStart && isIdentChar(sv[nameStart - 1])) --nameStart;
 
-          std::string fnName = s.substr(nameStart, nameEnd - nameStart);
-          std::string prefix = trim(std::string_view(s.data() + stmtStart, nameStart - stmtStart));
-          std::string params = s.substr(openP + 1, closeP - openP - 1);
-          std::string body   = s.substr(topOpenBrace + 1, topCloseBrace - topOpenBrace - 1);
+          const std::string_view fnName = sv.substr(nameStart, nameEnd - nameStart);
+          const std::string_view prefix = trimView(sv.substr(stmtStart, nameStart - stmtStart));
+          const std::string_view params = sv.substr(openP + 1, closeP - openP - 1);
+          const std::string_view body   = sv.substr(topOpenBrace + 1, topCloseBrace - topOpenBrace - 1);
 
-          size_t km = prefix.find("__MTL_KERNEL__(");
-          if (km != std::string::npos) {
-            size_t exprStart = km + 15;
+          if (const size_t km = prefix.find("__MTL_KERNEL__("); km != std::string_view::npos) {
+            const size_t exprStart = km + 15;
             int kd = 1;
             size_t kp = exprStart;
             while (kp < prefix.size() && kd > 0) {
@@ -843,8 +838,7 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
               else if (prefix[kp] == ')') --kd;
               ++kp;
             }
-            std::string expr = prefix.substr(exprStart, kp - 1 - exprStart);
-            int wg = evalConstExpr(expr);
+            const int wg = evalConstExpr(prefix.substr(exprStart, kp - 1 - exprStart));
             items.push_back({TopItem::KERNEL, {}, prefix, fnName, params, body, wg});
             continue;
           } else if (!fnName.empty()) {
@@ -854,10 +848,10 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
         }
       }
     } else {
-      std::string tc = trim(chunk);
-      if (tc.starts_with("typedef ") && tc.find('{') == std::string::npos && tc.find('*') != std::string::npos) {
+      const std::string_view tc = trimView(chunk);
+      if (tc.starts_with("typedef ") && tc.find('{') == std::string_view::npos && tc.find('*') != std::string_view::npos) {
         size_t endId = tc.size() - 1;
-        while (endId > 0 && std::isspace((unsigned char)tc[endId - 1])) --endId;
+        while (endId > 0 && std::isspace(static_cast<unsigned char>(tc[endId - 1]))) --endId;
         size_t startId = endId;
         while (startId > 0 && isIdentChar(tc[startId - 1])) --startId;
         if (endId > startId) {
@@ -866,7 +860,7 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
       } else if (!tc.starts_with("typedef ") && !tc.starts_with("struct ") &&
                  !tc.starts_with("union ") && !tc.starts_with("enum ") &&
                  tc.ends_with(");")) {
-        size_t closeP = tc.size() - 2;
+        const size_t closeP = tc.size() - 2;
         int pd = 1;
         size_t openP = closeP;
         while (openP > 0 && pd > 0) {
@@ -876,13 +870,13 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
         }
         if (pd == 0) {
           size_t nameEnd = openP;
-          while (nameEnd > 0 && std::isspace((unsigned char)tc[nameEnd - 1])) --nameEnd;
+          while (nameEnd > 0 && std::isspace(static_cast<unsigned char>(tc[nameEnd - 1]))) --nameEnd;
           size_t nameStart = nameEnd;
           while (nameStart > 0 && isIdentChar(tc[nameStart - 1])) --nameStart;
-          std::string fnName = tc.substr(nameStart, nameEnd - nameStart);
+          const std::string_view fnName = tc.substr(nameStart, nameEnd - nameStart);
           if (!fnName.empty()) {
-            std::string prefix = trim(std::string_view(tc.data(), nameStart));
-            std::string params = tc.substr(openP + 1, closeP - openP - 1);
+            const std::string_view prefix = trimView(tc.substr(0, nameStart));
+            const std::string_view params = tc.substr(openP + 1, closeP - openP - 1);
             items.push_back({TopItem::PROTO, {}, prefix, fnName, params, {}, 0});
             continue;
           }
@@ -890,7 +884,7 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
       }
     }
 
-    items.push_back({TopItem::RAW, std::string(chunk) + "\n", {}, {}, {}, {}, 0});
+    items.push_back({TopItem::RAW, chunk, {}, {}, {}, {}, 0});
   }
 
   // Fixed-point pass: find all helper functions that transitively use _mtl_wi
@@ -905,7 +899,7 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
     changed = false;
     for (const auto& it : items) {
       if (it.kind == TopItem::FUNC && !needsWi.contains(it.name)) {
-        for (const auto& callee : needsWi) {
+        for (std::string_view callee : needsWi) {
           if (callsFunction(it.body, callee)) {
             needsWi.insert(it.name);
             changed = true;
@@ -916,125 +910,168 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
     }
   }
 
-  auto qualifyHelperParams = [&](std::string_view rawParams, bool addWi) -> std::string {
-    auto plist = splitParams(rawParams);
-    std::ostringstream oss;
-    for (size_t idx = 0; idx < plist.size(); ++idx) {
-      if (idx > 0) oss << ", ";
-      std::string decl = plist[idx];
-      if (decl.find('*') != std::string::npos &&
-          !containsIdentifier(decl, "device") &&
-          !containsIdentifier(decl, "threadgroup") &&
-          !containsIdentifier(decl, "constant") &&
-          !containsIdentifier(decl, "thread")) {
-        bool hasPtrTypedef = false;
-        for (const auto& pt : pointerTypedefs) {
-          if (containsIdentifier(decl, pt)) { hasPtrTypedef = true; break; }
-        }
-        if (!hasPtrTypedef) decl = "thread " + decl;
-      }
-      oss << decl;
+  auto needsThreadQualifier = [&](std::string_view decl) -> bool {
+    if (decl.find('*') == std::string_view::npos) return false;
+    if (containsIdentifier(decl, "device") || containsIdentifier(decl, "threadgroup") ||
+        containsIdentifier(decl, "constant") || containsIdentifier(decl, "thread")) {
+      return false;
     }
-    if (addWi) {
-      if (!plist.empty()) oss << ", ";
-      oss << "const thread _MtlWorkItem& _mtl_wi";
-    }
-    return oss.str();
+    return std::ranges::none_of(pointerTypedefs, [&](std::string_view pt) {
+      return containsIdentifier(decl, pt);
+    });
   };
 
-  auto qualifyHelperReturn = [&](const std::string& pref) -> std::string {
-    if (pref.find('*') != std::string::npos &&
-        !containsIdentifier(pref, "device") &&
-        !containsIdentifier(pref, "threadgroup") &&
-        !containsIdentifier(pref, "constant") &&
-        !containsIdentifier(pref, "thread")) {
-      bool hasPtrTypedef = false;
-      for (const auto& pt : pointerTypedefs) {
-        if (containsIdentifier(pref, pt)) { hasPtrTypedef = true; break; }
-      }
-      if (!hasPtrTypedef) return "thread " + pref;
+  auto appendHelperReturn = [&](std::string_view pref, std::string& dst) {
+    if (needsThreadQualifier(pref)) dst.append("thread ");
+    dst.append(pref);
+  };
+
+  auto appendHelperParams = [&](std::string_view rawParams, bool addWi, std::string& dst) {
+    const auto plist = splitParams(rawParams);
+    for (size_t idx = 0; idx < plist.size(); ++idx) {
+      if (idx > 0) dst.append(", ");
+      const std::string_view decl = plist[idx];
+      if (needsThreadQualifier(decl)) dst.append("thread ");
+      dst.append(decl);
     }
-    return pref;
+    if (addWi) {
+      if (!plist.empty()) dst.append(", ");
+      dst.append("const thread _MtlWorkItem& _mtl_wi");
+    }
   };
 
   MetalTranslatedProgram result;
-  std::ostringstream out;
-  out << OPENCL_COMPAT_METAL_H << "\n";
+  std::string& out = result.mslSource;
+  const std::string_view compatHdr(OPENCL_COMPAT_METAL_H);
+  out.reserve(compatHdr.size() + s.size() + s.size() / 4 + 1024);
+  out.append(compatHdr);
+  out.push_back('\n');
+
+  std::string kparams;
+  std::string kprologue;
+  kparams.reserve(512);
+  kprologue.reserve(256);
 
   for (const auto& it : items) {
     if (it.kind == TopItem::RAW) {
-      out << it.rawText;
+      out.append(it.rawText);
+      if (!it.rawText.ends_with('\n')) out.push_back('\n');
     } else if (it.kind == TopItem::PROTO) {
-      std::string pref = qualifyHelperReturn(it.prefix);
-      std::string p = qualifyHelperParams(it.params, needsWi.contains(it.name));
-      out << pref << " " << it.name << "(" << p << ");\n";
+      appendHelperReturn(it.prefix, out);
+      out.push_back(' ');
+      out.append(it.name);
+      out.push_back('(');
+      appendHelperParams(it.params, needsWi.contains(it.name), out);
+      out.append(");\n");
     } else if (it.kind == TopItem::FUNC) {
-      std::string pref = qualifyHelperReturn(it.prefix);
-      bool addWi = needsWi.contains(it.name);
-      std::string p = qualifyHelperParams(it.params, addWi);
+      const bool addWi = needsWi.contains(it.name);
+      appendHelperReturn(it.prefix, out);
+      out.push_back(' ');
+      out.append(it.name);
+      out.push_back('(');
+      appendHelperParams(it.params, addWi, out);
+      out.append(") {");
       std::string b = qualifyBodyPointers(it.body, pointerTypedefs);
       if (addWi) b = rewriteCallsInRange(b, needsWi);
-      out << pref << " " << it.name << "(" << p << ") {" << b << "}\n";
+      out.append(b);
+      out.append("}\n");
     } else if (it.kind == TopItem::KERNEL) {
-      result.kernelWgSizes[it.name] = it.wgSize;
-      auto plist = splitParams(it.params);
+      const std::string kernelName(it.name);
+      result.kernelWgSizes[kernelName] = it.wgSize;
+
+      const auto plist = splitParams(it.params);
       uint64_t bufMask = 0;
-      std::ostringstream kparams, kprologue;
+      kparams.clear();
+      kprologue.clear();
 
       for (size_t idx = 0; idx < plist.size(); ++idx) {
-        if (idx > 0) kparams << ", ";
-        const std::string& decl = plist[idx];
+        if (idx > 0) kparams.append(", ");
+        const std::string_view decl = plist[idx];
 
         size_t nameEnd = decl.size();
-        while (nameEnd > 0 && std::isspace((unsigned char)decl[nameEnd - 1])) --nameEnd;
+        while (nameEnd > 0 && std::isspace(static_cast<unsigned char>(decl[nameEnd - 1]))) --nameEnd;
         size_t nameStart = nameEnd;
         while (nameStart > 0 && isIdentChar(decl[nameStart - 1])) --nameStart;
-        std::string pname = decl.substr(nameStart, nameEnd - nameStart);
-        std::string ptype = trim(std::string_view(decl.data(), nameStart));
+        const std::string_view pname = decl.substr(nameStart, nameEnd - nameStart);
+        std::string_view ptype = trimView(decl.substr(0, nameStart));
 
-        bool isPtr = (decl.find('*') != std::string::npos);
+        bool isPtr = (decl.find('*') != std::string_view::npos);
         if (!isPtr) {
-          for (const auto& pt : pointerTypedefs) {
-            if (containsIdentifier(ptype, pt)) { isPtr = true; break; }
-          }
+          isPtr = std::ranges::any_of(pointerTypedefs, [&](std::string_view pt) {
+            return containsIdentifier(ptype, pt);
+          });
         }
 
         if (isPtr) {
           bufMask |= (1ULL << idx);
-          std::string fixedDecl = decl;
-          if (!containsIdentifier(fixedDecl, "device") && !containsIdentifier(fixedDecl, "constant") &&
-              fixedDecl.find('*') != std::string::npos) {
-            fixedDecl = "device " + fixedDecl;
+          if (!containsIdentifier(decl, "device") && !containsIdentifier(decl, "constant") &&
+              decl.find('*') != std::string_view::npos) {
+            kparams.append("device ");
           }
-          kparams << fixedDecl << " [[buffer(" << idx << ")]]";
+          kparams.append(decl);
+          kparams.append(" [[buffer(");
+          appendInt(kparams, idx);
+          kparams.append(")]]");
         } else {
-          if (ptype.starts_with("const ")) ptype = trim(ptype.substr(6));
-          kparams << "constant " << ptype << "& _karg_" << pname << " [[buffer(" << idx << ")]]";
-          kprologue << "  " << ptype << " " << pname << " = _karg_" << pname << ";\n";
+          if (ptype.starts_with("const ")) ptype = trimView(ptype.substr(6));
+          kparams.append("constant ");
+          kparams.append(ptype);
+          kparams.append("& _karg_");
+          kparams.append(pname);
+          kparams.append(" [[buffer(");
+          appendInt(kparams, idx);
+          kparams.append(")]]");
+
+          kprologue.append("  ");
+          kprologue.append(ptype);
+          kprologue.push_back(' ');
+          kprologue.append(pname);
+          kprologue.append(" = _karg_");
+          kprologue.append(pname);
+          kprologue.append(";\n");
         }
       }
 
-      result.kernelBufMasks[it.name] = bufMask;
-      if (!plist.empty()) kparams << ", ";
-      kparams << "uint2 _mtl_lid [[thread_position_in_threadgroup]], "
-              << "uint2 _mtl_gid [[threadgroup_position_in_grid]], "
-              << "uint2 _mtl_lsz [[threads_per_threadgroup]], "
-              << "uint2 _mtl_ggid [[thread_position_in_grid]], "
-              << "uint2 _mtl_gsz [[threads_per_grid]], "
-              << "uint2 _mtl_numg [[threadgroups_per_grid]]";
+      result.kernelBufMasks[kernelName] = bufMask;
+      if (!plist.empty()) kparams.append(", ");
+      kparams.append(
+          "uint2 _mtl_lid [[thread_position_in_threadgroup]], "
+          "uint2 _mtl_gid [[threadgroup_position_in_grid]], "
+          "uint2 _mtl_lsz [[threads_per_threadgroup]], "
+          "uint2 _mtl_ggid [[thread_position_in_grid]], "
+          "uint2 _mtl_gsz [[threads_per_grid]], "
+          "uint2 _mtl_numg [[threadgroups_per_grid]]");
 
       std::string b = qualifyBodyPointers(it.body, pointerTypedefs);
       b = rewriteCallsInRange(b, needsWi);
-      out << "[[max_total_threads_per_threadgroup(" << it.wgSize << ")]]\n"
-          << "kernel void " << it.name << "(" << kparams.str() << ") {\n"
-          << "  const _MtlWorkItem _mtl_wi = {_mtl_lid.x, _mtl_gid.x, _mtl_gid.y, _mtl_lsz.x, _mtl_gsz.x, _mtl_ggid.x, _mtl_numg.x};\n"
-          << kprologue.str()
-          << b << "\n}\n";
+
+      out.append("[[max_total_threads_per_threadgroup(");
+      appendInt(out, it.wgSize);
+      out.append(")]]\nkernel void ");
+      out.append(it.name);
+      out.push_back('(');
+      out.append(kparams);
+      out.append(") {\n"
+                 "  const _MtlWorkItem _mtl_wi = {_mtl_lid.x, _mtl_gid.x, _mtl_gid.y, _mtl_lsz.x, _mtl_gsz.x, _mtl_ggid.x, _mtl_numg.x};\n");
+      out.append(kprologue);
+      out.append(b);
+      out.append("\n}\n");
     }
   }
 
-  result.mslSource = out.str();
   return result;
+}
+
+static std::string readFileToString(const fs::path& path) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) return {};
+  const auto sz = f.tellg();
+  if (sz <= 0) return {};
+  std::string buf(static_cast<size_t>(sz), '\0');
+  f.seekg(0, std::ios::beg);
+  f.read(buf.data(), sz);
+  buf.resize(static_cast<size_t>(f.gcount()));
+  return buf;
 }
 
 MetalTranslatedProgram compileOpenCLToMSL(
@@ -1085,22 +1122,51 @@ MetalTranslatedProgram compileOpenCLToMSL(
     inf << preCleanOpenCL(mainSource);
   }
 
-  std::ostringstream cmd;
-  cmd << "/usr/bin/clang -E -P -x c -nostdinc -w "
-      << "-U__SIZEOF_INT128__ -DNO_INT128=1 -DMETAL_BACKEND=1 -DNO_ASM=1 "
-      << "-I\"" << baseDir.string() << "\" "
-      << "-include \"" << (baseDir / "opencl_pre.h").string() << "\" ";
+  const std::string baseDirStr = baseDir.string();
+  const std::string prePathStr = (baseDir / "opencl_pre.h").string();
+  const std::string inPathStr  = inFile.string();
+  const std::string outPathStr = outFile.string();
+  const std::string errPathStr = errFile.string();
 
-  std::istringstream iss(options);
-  std::string tok;
-  while (iss >> tok) {
+  std::string cmd;
+  cmd.reserve(256 + baseDirStr.size() + prePathStr.size() + options.size() +
+              inPathStr.size() + outPathStr.size() + errPathStr.size());
+  cmd.append("/usr/bin/clang -E -P -x c -nostdinc -w "
+             "-U__SIZEOF_INT128__ -DNO_INT128=1 -DMETAL_BACKEND=1 -DNO_ASM=1 -I\"");
+  cmd.append(baseDirStr);
+  cmd.append("\" -include \"");
+  cmd.append(prePathStr);
+  cmd.append("\" ");
+
+  // Split `options` on whitespace using string_view
+  std::string_view opt = options;
+  while (!opt.empty()) {
+    while (!opt.empty() && std::isspace(static_cast<unsigned char>(opt.front()))) {
+      opt.remove_prefix(1);
+    }
+    if (opt.empty()) break;
+    size_t end = 0;
+    while (end < opt.size() && !std::isspace(static_cast<unsigned char>(opt[end]))) {
+      ++end;
+    }
+    const std::string_view tok = opt.substr(0, end);
+    opt.remove_prefix(end);
     if (tok.starts_with("-D")) {
-      cmd << "'" << tok << "' ";
+      cmd.push_back('\'');
+      cmd.append(tok);
+      cmd.append("' ");
     }
   }
-  cmd << "\"" << inFile.string() << "\" -o \"" << outFile.string() << "\" 2>\"" << errFile.string() << "\"";
 
-  int rc = std::system(cmd.str().c_str());
+  cmd.push_back('"');
+  cmd.append(inPathStr);
+  cmd.append("\" -o \"");
+  cmd.append(outPathStr);
+  cmd.append("\" 2>\"");
+  cmd.append(errPathStr);
+  cmd.push_back('"');
+
+  const int rc = std::system(cmd.c_str());
   if (rc != 0 && ((WIFSIGNALED(rc) && WTERMSIG(rc) == SIGINT) ||
                   (WIFEXITED(rc) && WEXITSTATUS(rc) == 130))) {
     std::error_code ec;
@@ -1110,25 +1176,18 @@ MetalTranslatedProgram compileOpenCLToMSL(
     std::raise(SIGINT);
     throw std::runtime_error("Interrupted by SIGINT");
   }
+
   std::string preprocessed;
   if (rc == 0) {
-    std::ifstream of(outFile);
-    std::ostringstream ss;
-    ss << of.rdbuf();
-    preprocessed = ss.str();
+    preprocessed = readFileToString(outFile);
   } else {
-    std::ifstream ef(errFile);
-    std::ostringstream ss;
-    ss << ef.rdbuf();
+    std::string errText = readFileToString(errFile);
     std::error_code ec;
-    fs::remove(inFile, ec); fs::remove(outFile, ec); fs::remove(errFile, ec);
-    throw std::runtime_error("clang -E preprocessing failed:\n" + ss.str());
+    fs::remove(inFile, ec);
+    fs::remove(outFile, ec);
+    fs::remove(errFile, ec);
+    throw std::runtime_error("clang -E preprocessing failed:\n" + errText);
   }
-
-  std::error_code ec;
-  fs::remove(inFile, ec);
-  fs::remove(outFile, ec);
-  fs::remove(errFile, ec);
 
   return translateFlatC(preprocessed);
 }
