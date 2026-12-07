@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
 #include <cctype>
 #include <csignal>
 #include <sys/wait.h>
@@ -15,7 +18,9 @@
 #include <ranges>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <unistd.h>
 
@@ -163,6 +168,39 @@ template <typename Src> inline int    as_int(Src v)    { return as_type<int>(v);
 template <typename Src> inline uint   as_uint(Src v)   { return as_type<uint>(v); }
 )msl";
 
+static constexpr std::string_view trimView(std::string_view sv) noexcept {
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+static constexpr bool nextLine(std::string_view& cursor, std::string_view& outLine) noexcept {
+  if (cursor.empty()) return false;
+  const size_t nl = cursor.find('\n');
+  if (nl == std::string_view::npos) {
+    outLine = cursor;
+    cursor = {};
+  } else {
+    outLine = cursor.substr(0, nl);
+    cursor.remove_prefix(nl + 1);
+  }
+  if (outLine.ends_with('\r')) outLine.remove_suffix(1);
+  return true;
+}
+
+template <typename Int>
+static void appendInt(std::string& out, Int value) {
+  std::array<char, 24> buf{};
+  const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), value);
+  if (ec == std::errc{}) {
+    out.append(buf.data(), static_cast<size_t>(ptr - buf.data()));
+  }
+}
+
 static void replaceAll(std::string& s, std::string_view from, std::string_view to) {
   size_t pos = 0;
   while ((pos = s.find(from, pos)) != std::string::npos) {
@@ -172,64 +210,81 @@ static void replaceAll(std::string& s, std::string_view from, std::string_view t
 }
 
 // Pre-clean raw .cl text before clang -E
-static std::string preCleanOpenCL(const std::string& src) {
-  std::istringstream in(src);
-  std::ostringstream out;
-  std::string line;
-  while (std::getline(in, line)) {
-    size_t first = line.find_first_not_of(" \t");
-    if (first != std::string::npos) {
-      std::string_view trimmed(line.data() + first, line.size() - first);
+static std::string preCleanOpenCL(std::string_view src) {
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 7> kLineRewrites = {{
+      {"__has_builtin(__builtin_nontemporal_load)",  "0"},
+      {"__has_builtin(__builtin_nontemporal_store)", "0"},
+      {"void local *",                               "local void *"},
+      {"void global *",                              "global void *"},
+      {".a[0]",                                      ".a.x"},
+      {".a[1]",                                      ".a.y"},
+      {"union { uint2 a;",                           "union { struct { uint x, y; } a;"},
+  }};
+
+  std::string out;
+  out.reserve(src.size() + 256);
+
+  std::string scratch; // Reused only on lines that actually match a rewrite rule
+  std::string_view cursor = src;
+  std::string_view line;
+
+  while (nextLine(cursor, line)) {
+    const size_t first = line.find_first_not_of(" \t");
+    if (first != std::string_view::npos) {
+      const std::string_view trimmed = line.substr(first);
       if (trimmed.starts_with("#pragma OPENCL") || trimmed.starts_with("#pragma clang diagnostic")) {
-        out << "\n";
+        out.push_back('\n');
         continue;
       }
       if (trimmed.starts_with("#define OVERLOAD ")) {
-        out << "#define OVERLOAD\n";
+        out.append("#define OVERLOAD\n");
         continue;
       }
       if (trimmed.starts_with("#define KERNEL(x)")) {
-        out << "#define KERNEL(x) __MTL_KERNEL__(x) void\n";
+        out.append("#define KERNEL(x) __MTL_KERNEL__(x) void\n");
         continue;
       }
       if (trimmed.starts_with("#define assert(")) {
-        out << "#define assert(condition)\n";
+        out.append("#define assert(condition)\n");
         continue;
       }
       if (trimmed.starts_with("kernel void ")) {
-        out << "__MTL_KERNEL__(64) void " << trimmed.substr(12) << "\n";
+        out.append("__MTL_KERNEL__(64) void ");
+        out.append(trimmed.substr(12));
+        out.push_back('\n');
         continue;
       }
       if (trimmed.starts_with("kernel __attribute__")) {
-        size_t vpos = line.find("void ");
-        if (vpos != std::string::npos) {
-          out << "__MTL_KERNEL__(64) " << line.substr(vpos) << "\n";
+        if (const size_t vpos = line.find("void "); vpos != std::string_view::npos) {
+          out.append("__MTL_KERNEL__(64) ");
+          out.append(line.substr(vpos));
+          out.push_back('\n');
           continue;
         }
       }
     }
-    replaceAll(line, "__has_builtin(__builtin_nontemporal_load)", "0");
-    replaceAll(line, "__has_builtin(__builtin_nontemporal_store)", "0");
-    replaceAll(line, "void local *", "local void *");
-    replaceAll(line, "void global *", "global void *");
-    replaceAll(line, ".a[0]", ".a.x");
-    replaceAll(line, ".a[1]", ".a.y");
-    replaceAll(line, "union { uint2 a;", "union { struct { uint x, y; } a;");
-    out << line << "\n";
+
+    const bool needsRewrite = std::ranges::any_of(
+        kLineRewrites, [&](const auto& rule) { return line.find(rule.first) != std::string_view::npos; });
+
+    if (!needsRewrite) [[likely]] {
+      out.append(line);
+      out.push_back('\n');
+    } else {
+      scratch.assign(line);
+      for (const auto& [from, to] : kLineRewrites) {
+        replaceAll(scratch, from, to);
+      }
+      out.append(scratch);
+      out.push_back('\n');
+    }
   }
-  return out.str();
+  return out;
 }
 
 // Simple recursive-descent constant integer evaluator for KERNEL(expr) after macro expansion
 namespace {
-  struct TransparentStringHash {
-    using is_transparent = void;
-    size_t operator()(std::string_view sv) const noexcept {
-      return std::hash<std::string_view>{}(sv);
-    }
-  };
-  
-  using StringSet = std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>;
+  using StringViewSet = std::unordered_set<std::string_view>;
   
   struct ConstEval {
   std::string_view s;
@@ -460,12 +515,6 @@ static std::string cleanTokensForMSL(const std::string& s) {
   return out;
 }
 
-static std::string trim(std::string_view sv) {
-  size_t a = 0, b = sv.size();
-  while (a < b && std::isspace((unsigned char)sv[a])) ++a;
-  while (b > a && std::isspace((unsigned char)sv[b - 1])) --b;
-  return std::string(sv.substr(a, b - a));
-}
 
 static bool containsIdentifier(std::string_view body, std::string_view ident) {
   size_t pos = 0;
@@ -495,7 +544,7 @@ static bool callsFunction(std::string_view body, std::string_view fn) {
 
 // Qualify unqualified local pointer declarations `int4 *pu = ...` and casts `(int4 *)u` inside bodies
 static std::string qualifyBodyPointers(std::string_view sv,
-                                       const StringSet& pointerTypedefs) {
+                                       const StringViewSet& pointerTypedefs) {
   static constexpr std::array<std::string_view, 19> skipWords = {
       "return", "else", "case", "goto", "break", "continue",
       "if", "for", "while", "do", "switch",
@@ -551,7 +600,7 @@ static std::string qualifyBodyPointers(std::string_view sv,
       if (identCount > 0 && j < n && sv[j] == '*') {
         size_t k = j + 1;
         while (k < n && std::isspace((unsigned char)sv[k])) ++k;
-        if (k + 5 <= n && sv.substr(k, 5) == "const" && (k + 5 == n || !isIdentChar(sv[k + 5]))) {
+        if (k + 5 <= n && sv.substr(k).starts_with("const") && (k + 5 == n || !isIdentChar(sv[k + 5]))) {
           k += 5;
           while (k < n && std::isspace((unsigned char)sv[k])) ++k;
         }
@@ -622,7 +671,7 @@ static std::string qualifyBodyPointers(std::string_view sv,
   return out;
 }
 
-static std::string rewriteCallsInRange(std::string_view sv, const StringSet& needsWi) {
+static std::string rewriteCallsInRange(std::string_view sv, const StringViewSet& needsWi) {
   std::string out;
   out.reserve(sv.size() + 64);
   size_t i = 0, n = sv.size();
@@ -633,16 +682,16 @@ static std::string rewriteCallsInRange(std::string_view sv, const StringSet& nee
       if (i < n) out += sv[i++];
       continue;
     }
-    if (isIdentChar(sv[i]) && !std::isdigit((unsigned char)sv[i])) {
-      bool memberAccess = (i > 0 && (sv[i - 1] == '.' || sv[i - 1] == '>'));
-      size_t start = i;
+    if (isIdentChar(sv[i]) && !std::isdigit(static_cast<unsigned char>(sv[i]))) {
+      const bool memberAccess = (i > 0 && (sv[i - 1] == '.' || sv[i - 1] == '>'));
+      const size_t start = i;
       while (i < n && isIdentChar(sv[i])) ++i;
-      std::string_view ident = sv.substr(start, i - start);
+      const std::string_view ident = sv.substr(start, i - start);
       if (!memberAccess && needsWi.contains(ident)) {
         size_t j = i;
-        while (j < n && std::isspace((unsigned char)sv[j])) ++j;
+        while (j < n && std::isspace(static_cast<unsigned char>(sv[j]))) ++j;
         if (j < n && sv[j] == '(') {
-          size_t openP = j;
+          const size_t openP = j;
           int depth = 1;
           ++j;
           while (j < n && depth > 0) {
@@ -651,20 +700,21 @@ static std::string rewriteCallsInRange(std::string_view sv, const StringSet& nee
             else if (sv[j] == ')') --depth;
             ++j;
           }
-          size_t closeP = j - 1;
-          std::string inner = rewriteCallsInRange(sv.substr(openP + 1, closeP - openP - 1), needsWi);
-          std::string trimmedInner = trim(inner);
-          out += ident;
-          if (trimmedInner.empty()) {
-            out += "(_mtl_wi)";
+          const size_t closeP = j - 1;
+          const std::string inner = rewriteCallsInRange(sv.substr(openP + 1, closeP - openP - 1), needsWi);
+          out.append(ident);
+          if (trimView(inner).empty()) {
+            out.append("(_mtl_wi)");
           } else {
-            out += "(" + inner + ", _mtl_wi)";
+            out.push_back('(');
+            out.append(inner);
+            out.append(", _mtl_wi)");
           }
           i = j;
           continue;
         }
       }
-      out += ident;
+      out.append(ident);
       continue;
     }
     out += sv[i++];
@@ -674,17 +724,17 @@ static std::string rewriteCallsInRange(std::string_view sv, const StringSet& nee
 
 struct TopItem {
   enum Kind { RAW, PROTO, FUNC, KERNEL } kind{RAW};
-  std::string rawText;
-  std::string prefix;
-  std::string name;
-  std::string params;
-  std::string body;
+  std::string_view rawText;
+  std::string_view prefix;
+  std::string_view name;
+  std::string_view params;
+  std::string_view body;
   int wgSize{256};
 };
 
-static std::vector<std::string> splitParams(std::string_view params) {
-  std::vector<std::string> res;
-  std::string t = trim(params);
+static std::vector<std::string_view> splitParams(std::string_view params) {
+  std::vector<std::string_view> res;
+  const std::string_view t = trimView(params);
   if (t.empty() || t == "void") return res;
   int depth = 0;
   size_t start = 0;
@@ -692,11 +742,11 @@ static std::vector<std::string> splitParams(std::string_view params) {
     if (params[i] == '(') ++depth;
     else if (params[i] == ')') --depth;
     else if (params[i] == ',' && depth == 0) {
-      res.push_back(trim(params.substr(start, i - start)));
+      res.push_back(trimView(params.substr(start, i - start)));
       start = i + 1;
     }
   }
-  res.push_back(trim(params.substr(start)));
+  res.push_back(trimView(params.substr(start)));
   return res;
 }
 
@@ -705,7 +755,7 @@ static std::vector<std::string> splitParams(std::string_view params) {
 static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
   std::string s = cleanTokensForMSL(flatSrc);
   std::vector<TopItem> items;
-  StringSet pointerTypedefs;
+  StringViewSet pointerTypedefs;
 
   size_t i = 0, n = s.size();
   while (i < n) {
@@ -844,7 +894,7 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
   }
 
   // Fixed-point pass: find all helper functions that transitively use _mtl_wi
-  StringSet needsWi;
+  StringViewSet needsWi;
   for (const auto& it : items) {
     if (it.kind == TopItem::FUNC && containsIdentifier(it.body, "_mtl_wi")) {
       needsWi.insert(it.name);
