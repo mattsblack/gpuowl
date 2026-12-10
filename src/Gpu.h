@@ -255,7 +255,7 @@ private:
   WordBuf bufData;   // Main int buffer with the words.
   WordBuf bufAux;    // Auxiliary int buffer, used in transposing data in/out and in check.
   WordBuf bufCheck;  // Buffers used with the error check.
-  WordBuf bufStage;  // The check buffer at a log, in logical order, while copyQueue reads it (see startStageRead)
+  HostReadBuffer<Word> bufStage;  // The check buffer at a log, in logical order, while copyQueue reads it (see startStageRead)
 
   // Carry buffers, used in carry and fusedCarry.
   DeviceBuffer<i64> bufCarry;  // Carry shuttle.
