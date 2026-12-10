@@ -1491,6 +1491,7 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   BUF(bufStatsCarry, CARRY_SIZE + 2),
   hostStage{copyQueue, N * fft.WordSize / sizeof(Word)},
   hostStageSum{copyQueue, 1},
+  stagingWords{shared.context->get(), N * fft.WordSize / sizeof(Word)},
 
   BUF(buf1, TOTAL_DATA_SIZE(fft, WIDTH, fft.shape.middle, SMALL_H, in_place64, in_place32, pad_size)),
   BUF(buf2, TOTAL_DATA_SIZE(fft, WIDTH, fft.shape.middle, SMALL_H, in_place64, in_place32, pad_size)),
@@ -2091,28 +2092,28 @@ void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Qu
 
   // Call the appropriate kernel
   if (kern == KMIDIN) {
-    Buffer<double> const *buf = recorded_kernel_args[arg++];
+    FftBuf const *buf = recorded_kernel_args[arg++];
     // If not in place, the input is from the scratch buffer
-    Buffer<double> const *in = in_place ? buf : &buf3;
-    Buffer<double> const *out = buf;
+    FftBuf const *in = in_place ? buf : &buf3;
+    FftBuf const *out = buf;
     if (cache_group == 1) { kfftMidIn.setQueue(q); kfftMidIn.setKernelsToExecute(kernelsToExecuteX); kfftMidIn(*out, *in, base); }
     if (cache_group == 2) { kfftMidInGF31.setQueue(q); kfftMidInGF31.setKernelsToExecute(kernelsToExecuteX); kfftMidInGF31(*out, *in, base); }
     if (cache_group == 3) { kfftMidInGF61.setQueue(q); kfftMidInGF61.setKernelsToExecute(kernelsToExecuteX); kfftMidInGF61(*out, *in, base); }
   }
 
   if (kern == KFFTHIN) {
-    Buffer<double> const *out = recorded_kernel_args[arg++];
-    Buffer<double> const *in = recorded_kernel_args[arg++];
+    FftBuf const *out = recorded_kernel_args[arg++];
+    FftBuf const *in = recorded_kernel_args[arg++];
     if (cache_group == 1) { kfftHin.setQueue(q); kfftHin.setKernelsToExecute(kernelsToExecuteX); kfftHin(*out, *in, base); }
     if (cache_group == 2) { kfftHinGF31.setQueue(q); kfftHinGF31.setKernelsToExecute(kernelsToExecuteX); kfftHinGF31(*out, *in, base); }
     if (cache_group == 3) { kfftHinGF61.setQueue(q); kfftHinGF61.setKernelsToExecute(kernelsToExecuteX); kfftHinGF61(*out, *in, base); }
   }
 
   if (kern == KTAILSQUARE) {
-    Buffer<double> const *buf = recorded_kernel_args[arg++];
+    FftBuf const *buf = recorded_kernel_args[arg++];
     // If not in place, the output is to the scratch buffer
-    Buffer<double> const *in = buf;
-    Buffer<double> const *out = in_place ? buf : &buf3;
+    FftBuf const *in = buf;
+    FftBuf const *out = in_place ? buf : &buf3;
     tailWithZero([&](Queue* tq) {
       if (cache_group == 1) { ktailSquare.setQueue(tq); ktailSquare.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailSquare(*out, *in, base); }
       if (cache_group == 2) { ktailSquareGF31.setQueue(tq); ktailSquareGF31.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailSquareGF31(*out, *in, base); }
@@ -2125,11 +2126,11 @@ void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Qu
   }
 
   if (kern == KTAILMUL) {
-    Buffer<double> const *buf = recorded_kernel_args[arg++];
-    Buffer<double> const *in2 = recorded_kernel_args[arg++];
+    FftBuf const *buf = recorded_kernel_args[arg++];
+    FftBuf const *in2 = recorded_kernel_args[arg++];
     // If not in place, the output is to the scratch buffer
-    Buffer<double> const *in1 = buf;
-    Buffer<double> const *out = in_place ? buf : &buf3;
+    FftBuf const *in1 = buf;
+    FftBuf const *out = in_place ? buf : &buf3;
     tailWithZero([&](Queue* tq) {
       if (cache_group == 1) { ktailMul.setQueue(tq); ktailMul.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMul(*out, *in1, *in2, base); }
       if (cache_group == 2) { ktailMulGF31.setQueue(tq); ktailMulGF31.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulGF31(*out, *in1, *in2, base); }
@@ -2142,11 +2143,11 @@ void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Qu
   }
 
   if (kern == KTAILMULLOW) {
-    Buffer<double> const *buf = recorded_kernel_args[arg++];
-    Buffer<double> const *in2 = recorded_kernel_args[arg++];
+    FftBuf const *buf = recorded_kernel_args[arg++];
+    FftBuf const *in2 = recorded_kernel_args[arg++];
     // If not in place, the output is to the scratch buffer
-    Buffer<double> const *in1 = buf;
-    Buffer<double> const *out = in_place ? buf : &buf3;
+    FftBuf const *in1 = buf;
+    FftBuf const *out = in_place ? buf : &buf3;
     tailWithZero([&](Queue* tq) {
       if (cache_group == 1) { ktailMulLow.setQueue(tq); ktailMulLow.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulLow(*out, *in1, *in2, base); }
       if (cache_group == 2) { ktailMulLowGF31.setQueue(tq); ktailMulLowGF31.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulLowGF31(*out, *in1, *in2, base); }
@@ -2159,12 +2160,12 @@ void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Qu
   }
 
   if (kern == KTAILMULDELTA) {
-    Buffer<double> const *buf = recorded_kernel_args[arg++];
-    Buffer<double> const *a = recorded_kernel_args[arg++];
-    Buffer<double> const *b = recorded_kernel_args[arg++];
+    FftBuf const *buf = recorded_kernel_args[arg++];
+    FftBuf const *a = recorded_kernel_args[arg++];
+    FftBuf const *b = recorded_kernel_args[arg++];
     // If not in place, the output is to the scratch buffer
-    Buffer<double> const *in1 = buf;
-    Buffer<double> const *out = in_place ? buf : &buf3;
+    FftBuf const *in1 = buf;
+    FftBuf const *out = in_place ? buf : &buf3;
     tailWithZero([&](Queue* tq) {
       if (cache_group == 1) { ktailMulDelta.setQueue(tq); ktailMulDelta.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulDelta(*out, *in1, *a, *b, base); }
       if (cache_group == 2) { ktailMulDeltaGF31.setQueue(tq); ktailMulDeltaGF31.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulDeltaGF31(*out, *in1, *a, *b, base); }
@@ -2177,18 +2178,18 @@ void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Qu
   }
 
   if (kern == KMIDOUT) {
-    Buffer<double> const *buf = recorded_kernel_args[arg++];
+    FftBuf const *buf = recorded_kernel_args[arg++];
     // If not in place, the input is from the scratch buffer
-    Buffer<double> const *in = in_place ? buf : &buf3;
-    Buffer<double> const *out = buf;
+    FftBuf const *in = in_place ? buf : &buf3;
+    FftBuf const *out = buf;
     if (cache_group == 1) { kfftMidOut.setQueue(q); kfftMidOut.setKernelsToExecute(kernelsToExecuteX); kfftMidOut(*out, *in, base); }
     if (cache_group == 2) { kfftMidOutGF31.setQueue(q); kfftMidOutGF31.setKernelsToExecute(kernelsToExecuteX); kfftMidOutGF31(*out, *in, base); }
     if (cache_group == 3) { kfftMidOutGF61.setQueue(q); kfftMidOutGF61.setKernelsToExecute(kernelsToExecuteX); kfftMidOutGF61(*out, *in, base); }
   }
 
   if (kern == KFFTW) {
-    Buffer<double> const *out = recorded_kernel_args[arg++];
-    Buffer<double> const *in = recorded_kernel_args[arg++];
+    FftBuf const *out = recorded_kernel_args[arg++];
+    FftBuf const *in = recorded_kernel_args[arg++];
     if (cache_group == 1) { kfftW.setQueue(q); kfftW(*out, *in); }
     if (cache_group == 2) { kfftWGF31.setQueue(q); kfftWGF31(*out, *in); }
     if (cache_group == 3) { kfftWGF61.setQueue(q); kfftWGF61(*out, *in); }
@@ -2213,49 +2214,49 @@ int Gpu::replay_next_arg(enum BOTTOM_HALF_KERNELS kern, int arg) {
 
 // Call the appropriate kernels to support hybrid FFTs and NTTs
 
-void Gpu::fftP(Buffer<double>& buf, Buffer<Word>& in) {
+void Gpu::fftP(FftBuf& buf, WordBuf& in) {
   // Work around a troublesome oddball case.  ModMul calls fftP and fftMidIn on one multiplication argument.  If !in_place, fftP writes to buf3, and fftMidIn is queued.
   // Modmul then calls fftP on the other multiplication argument.  If we don't replay now, fftP overwrite buf3.
   replay();  
   // If not in place, instead write the output to the scratch buffer
-  Buffer<double>  const*out = in_place ? &buf : &buf3;
+  FftBuf const *out = in_place ? &buf : &buf3;
   kfftP(*out, in);
 }
 
-void Gpu::fftMidIn(Buffer<double>& buf) {
+void Gpu::fftMidIn(FftBuf& buf) {
   // Record this call for later playback
   recorded_kernels.push_back(KMIDIN);
   recorded_kernel_args.push_back(&buf);
 }
 
-void Gpu::fftHin(Buffer<double>& out, Buffer<double>& in) {
+void Gpu::fftHin(FftBuf& out, FftBuf& in) {
   // Record this call for later playback
   recorded_kernels.push_back(KFFTHIN);
   recorded_kernel_args.push_back(&out);
   recorded_kernel_args.push_back(&in);
 }
 
-void Gpu::tailSquare(Buffer<double>& buf) {
+void Gpu::tailSquare(FftBuf& buf) {
   // Record this call for later playback
   recorded_kernels.push_back(KTAILSQUARE);
   recorded_kernel_args.push_back(&buf);
 }
 
-void Gpu::tailMul(Buffer<double>& buf, Buffer<double>& in2) {
+void Gpu::tailMul(FftBuf& buf, FftBuf& in2) {
   // Record this call for later playback
   recorded_kernels.push_back(KTAILMUL);
   recorded_kernel_args.push_back(&buf);
   recorded_kernel_args.push_back(&in2);
 }
 
-void Gpu::tailMulLow(Buffer<double>& buf, Buffer<double>& in2) {
+void Gpu::tailMulLow(FftBuf& buf, FftBuf& in2) {
   // Record this call for later playback
   recorded_kernels.push_back(KTAILMULLOW);
   recorded_kernel_args.push_back(&buf);
   recorded_kernel_args.push_back(&in2);
 }
 
-void Gpu::tailMulDelta(Buffer<double>& buf, Buffer<double>& a, Buffer<double>& b) {
+void Gpu::tailMulDelta(FftBuf& buf, FftBuf& a, FftBuf& b) {
   // Record this call for later playback
   recorded_kernels.push_back(KTAILMULDELTA);
   recorded_kernel_args.push_back(&buf);
@@ -2263,13 +2264,13 @@ void Gpu::tailMulDelta(Buffer<double>& buf, Buffer<double>& a, Buffer<double>& b
   recorded_kernel_args.push_back(&b);
 }
 
-void Gpu::fftMidOut(Buffer<double>& buf) {
+void Gpu::fftMidOut(FftBuf& buf) {
   // Record this call for later playback
   recorded_kernels.push_back(KMIDOUT);
   recorded_kernel_args.push_back(&buf);
 }
 
-void Gpu::fftW(Buffer<double>& out, Buffer<double>& in) {
+void Gpu::fftW(FftBuf& out, FftBuf& in) {
   // Record this call for later playback
   recorded_kernels.push_back(KFFTW);
   recorded_kernel_args.push_back(&out);
@@ -2278,50 +2279,50 @@ void Gpu::fftW(Buffer<double>& out, Buffer<double>& in) {
   endBottomHalf();
 }
 
-void Gpu::carryA(Buffer<Word>& out, Buffer<double>& in) {
+void Gpu::carryA(WordBuf& out, FftBuf& in) {
   assert(roePos <= ROE_SIZE);
   roePos < wantROE ? kCarryAROE(out, in, roePos++)
                    : kCarryA(out, in, updateCarryPos(1 << 2));
 }
 
-void Gpu::carryM(Buffer<Word>& out, Buffer<double>& in) {
+void Gpu::carryM(WordBuf& out, FftBuf& in) {
   assert(roePos <= ROE_SIZE);
   roePos < wantROE ? kCarryMROE(out, in, roePos++)
                    : kCarryM(out, in, updateCarryPos(1 << 3));
 }
 
-void Gpu::carryLL(Buffer<Word>& out, Buffer<double>& in) {
+void Gpu::carryLL(WordBuf& out, FftBuf& in) {
   kCarryLL(out, in, updateCarryPos(1 << 2));
 }
 
-void Gpu::carryFused(Buffer<double>& buf) {
+void Gpu::carryFused(FftBuf& buf) {
   // This kernel always ends the "bottom half".  Replay the recorded kernel calls.
   endBottomHalf();
   // Like fftP, if not in place write the output to the scratch buffer
-  Buffer<double> const *in = &buf;
-  Buffer<double> const *out = in_place ? &buf : &buf3;
+  FftBuf const *in = &buf;
+  FftBuf const *out = in_place ? &buf : &buf3;
   assert(roePos <= ROE_SIZE);
   roePos < wantROE ? kCarryFusedROE(*out, *in, roePos++)
                    : kCarryFused(*out, *in, updateCarryPos(1 << 0));
 }
 
-void Gpu::carryFusedMul(Buffer<double>& buf) {
+void Gpu::carryFusedMul(FftBuf& buf) {
   // This kernel always ends the "bottom half".  Replay the recorded kernel calls.
   endBottomHalf();
   // Like fftP, if not in place write the output to the scratch buffer
-  Buffer<double> const *in = &buf;
-  Buffer<double> const *out = in_place ? &buf : &buf3;
+  FftBuf const *in = &buf;
+  FftBuf const *out = in_place ? &buf : &buf3;
   assert(roePos <= ROE_SIZE);
   roePos < wantROE ? kCarryFusedMulROE(*out, *in, roePos++)
                    : kCarryFusedMul(*out, *in, updateCarryPos(1 << 1));
 }
 
-void Gpu::carryFusedLL(Buffer<double>& buf) {
+void Gpu::carryFusedLL(FftBuf& buf) {
   // This kernel always ends the "bottom half".  Replay the recorded kernel calls.
   endBottomHalf();
   // Like fftP, if not in place write the output to the scratch buffer
-  Buffer<double> const *in = &buf;
-  Buffer<double> const *out = in_place ? &buf : &buf3;
+  FftBuf const *in = &buf;
+  FftBuf const *out = in_place ? &buf : &buf3;
   kCarryFusedLL(*out, *in, updateCarryPos(1 << 0));
 }
 
@@ -2352,8 +2353,8 @@ u32 Gpu::updateCarryPos(u32 bit) {
   return (statsBits & bit) && (carryPos < CARRY_SIZE) ? carryPos++ : carryPos;
 }
 
-vector<Buffer<Word>> Gpu::makeBufVector(u32 size) {
-  vector<Buffer<Word>> r;
+vector<WordBuf> Gpu::makeBufVector(u32 size) {
+  vector<WordBuf> r;
   r.reserve(size);
 for (u32 i = 0; i < size; ++i) { r.emplace_back(timeBufVect, &queue, N); }
   return r;
@@ -2424,7 +2425,7 @@ template<typename T>
 static bool isAllZero(vector<T> v) { return std::all_of(v.begin(), v.end(), [](T x) { return x == 0;}); }
 
 // Read from GPU, verifying the transfer with a sum, and retry on failure.
-vector<Word> Gpu::readChecked(Buffer<Word>& buf) {
+vector<Word> Gpu::readChecked(WordBuf& buf) {
   for (int nRetry = 0; nRetry < 3; ++nRetry) {
     bufSumOut.zero();
     transpOut(bufAux, buf, bufSumOut);       // transposeOut puts the words in logical order (also with PFA), and sums them
@@ -2454,7 +2455,7 @@ vector<Word> Gpu::readChecked(Buffer<Word>& buf) {
 // then read the snapshot into page-locked host memory on copyQueue, while the main queue goes on with the squarings.  Nothing
 // but this reads or writes bufStage, bufStageSum and the host buffers, so the main queue need not wait for the read.
 // finishStageRead collects it, and must be called before the next startStageRead.
-void Gpu::startStageRead(Buffer<Word>& buf) {
+void Gpu::startStageRead(WordBuf& buf) {
   assert(!stageReadPending);
   bufStageSum.zero();
   transpOut(bufStage, buf, bufStageSum);
@@ -2517,12 +2518,12 @@ vector<Word> Gpu::finishStageRead() {
   throw "GPU persistent read errors";
 }
 
-Words Gpu::readAndCompress(Buffer<Word>& buf)  { return compactBits(readChecked(buf), E); }
+Words Gpu::readAndCompress(WordBuf& buf)  { return compactBits(readChecked(buf), E); }
 vector<u32> Gpu::readCheck() { return readAndCompress(bufCheck); }
 vector<u32> Gpu::readData() { return readAndCompress(bufData); }
 
 // ioA := ioA * inB; inB must be the output of fftMidIn; inB is preserved
-void Gpu::mul(Buffer<Word>& ioA, Buffer<double>& inB, Buffer<double>& tmp1, bool mul3) {
+void Gpu::mul(WordBuf& ioA, FftBuf& inB, FftBuf& tmp1, bool mul3) {
   fftP(tmp1, ioA);
   fftMidIn(tmp1);
   tailMul(tmp1, inB);
@@ -2538,12 +2539,12 @@ void Gpu::mul(Buffer<Word>& ioA, Buffer<double>& inB, Buffer<double>& tmp1, bool
 }
 
 // ioA := ioA * inB; inB will end up in buf1 in the LEAD_MIDDLE state
-void Gpu::modMul(Buffer<Word>& ioA, Buffer<Word>& inB, bool mul3) {
+void Gpu::modMul(WordBuf& ioA, WordBuf& inB, bool mul3) {
   modMul(ioA, inB, LEAD_NONE, mul3);
 };
 
 // ioA := ioA * inB; inB will end up in buf1 in the LEAD_MIDDLE state
-void Gpu::modMul(Buffer<Word>& ioA, Buffer<Word>& inB, enum LEAD_TYPE leadInB, bool mul3) {
+void Gpu::modMul(WordBuf& ioA, WordBuf& inB, enum LEAD_TYPE leadInB, bool mul3) {
   if (leadInB == LEAD_NONE) fftP(buf1, inB);
   if (leadInB != LEAD_MIDDLE) fftMidIn(buf1);
   mul(ioA, buf1, buf2, mul3);
@@ -2614,10 +2615,14 @@ void Gpu::logTimeKernels() {
   profile.reset();
 }
 
-vector<Word> Gpu::readWords(Buffer<Word> &buf) {
-  if (fft.WordSize == 8) return buf.read();
-  vector<Word> const GPUdata = buf.read();
-  return fromGpuWords(GPUdata.data(), GPUdata.size());
+vector<Word> Gpu::readWords(WordBuf& buf) {
+  if (fft.WordSize == 8) {
+    vector<Word> out;
+    buf.readViaStaging(stagingWords, out);
+    return out;
+  }
+  auto view = buf.mapReadViaStaging(stagingWords);
+  return fromGpuWords(view.data(), view.size());
 }
 
 // The GPU's words, n Words of its raw data:  either 4-byte or 8-byte integers.  C++ code is expecting 8-byte integers.
@@ -2632,24 +2637,31 @@ vector<Word> Gpu::fromGpuWords(const Word* p, size_t n) {
   return CPUdata;
 }
 
-void Gpu::writeWords(Buffer<Word>& buf, vector<Word> &words) {
-  // GPU is expecting either 4-byte or 8-byte integers.  C++ code is using 8-byte integers.  Handle the "no conversion" case.
-  if (fft.WordSize == 8) buf.write(words);
-  // Convert 64-bit C++ Words into 32-bit GPU Words
-  else {
-    vector<Word> GPUdata;
-    GPUdata.resize(words.size() / 2);
-    assert((words.size() & 1) == 0);
-    for (u32 i = 0; i < words.size(); i += 2) {
-      GPUdata[i/2] = ((i64) words[i+1] << 32) | (u32) words[i];
-    }
-    buf.write(GPUdata);
+void Gpu::writeWords(WordBuf& buf, vector<Word>& words) {
+  if (fft.WordSize == 8) {
+    buf.writeViaStaging(stagingWords, std::span<const Word>{words});
+  } else {
+    const size_t nPacked = words.size() / 2;
+    {
+      auto view = queue.mapWriteStaging(stagingWords, nPacked);
+      Word* dst = view.data();
+      for (size_t i = 0; i < nPacked; ++i) {
+        dst[i] = static_cast<Word>(
+            (static_cast<u64>(static_cast<u32>(words[2 * i])) & 0xffffffffull) |
+            (static_cast<u64>(static_cast<u32>(words[2 * i + 1])) << 32));
+      }
+    }  // Unmaps before DMA begins
+    queue.copyBuf(stagingWords.get(), buf.get(), CopyDesc{
+        .srcOffsetBytes = 0,
+        .dstOffsetBytes = 0,
+        .bytes          = nPacked * sizeof(Word),
+    });
   }
 }
 
-void Gpu::writeIn(Buffer<Word>& buf, const vector<u32>& words) { writeIn(buf, expandBits(words, N, E)); }
+void Gpu::writeIn(WordBuf& buf, const vector<u32>& words) { writeIn(buf, expandBits(words, N, E)); }
 
-void Gpu::writeIn(Buffer<Word>& buf, vector<Word>&& words) {
+void Gpu::writeIn(WordBuf& buf, vector<Word>&& words) {
   // Words in the plain balanced range [-2^(b-1), 2^(b-1)) have a mean of -1/2 each, a coherent term in an FP32 transform that is
   // as large as the data from 1M words up; the kernels' own words are zero-mean (carryutil.cl).  Give the loaded words that form too.
   if (fft.shape.fft_type == FFT32) { zeroMeanWords(words, E); }
@@ -2658,7 +2670,7 @@ void Gpu::writeIn(Buffer<Word>& buf, vector<Word>&& words) {
 }
 
 // A:= A^h * B
-void Gpu::expMul(Buffer<Word>& A, u64 h, Buffer<Word>& B) {
+void Gpu::expMul(WordBuf& A, u64 h, WordBuf& B) {
   exponentiate(A, h);
   modMul(A, B);
 }
@@ -2676,7 +2688,7 @@ Words Gpu::expMul(const Words& A, u64 h, const Words& B, bool doSquareB) {
 static bool testBit(u64 x, int bit) { return x & (u64(1) << bit); }
 
 // See "left-to-right binary exponentiation" on wikipedia
-void Gpu::exponentiate(Buffer<Word>& bufInOut, u64 exp) {
+void Gpu::exponentiate(WordBuf& bufInOut, u64 exp) {
   if (exp == 0) {
     bufInOut.set(1);
   } else if (exp > 1) {
@@ -2718,7 +2730,7 @@ void Gpu::exponentiate(Buffer<Word>& bufInOut, u64 exp) {
 }
 
 // does either carryFused() or the expanded version depending on useLongCarry
-void Gpu::doCarry(Buffer<double>& in, Buffer<Word>& wordBuf) {
+void Gpu::doCarry(FftBuf& in, WordBuf& wordBuf) {
   if (useLongCarry) {
     fftW(buf3, in);
     carryA(wordBuf, buf3);
@@ -2730,7 +2742,7 @@ void Gpu::doCarry(Buffer<double>& in, Buffer<Word>& wordBuf) {
 }
 
 // Use buf1 (and buf23 if not in place) to do a single squaring.
-void Gpu::square(Buffer<Word>& out, Buffer<Word>& in, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut, bool doMul3, bool doLL) {
+void Gpu::square(WordBuf& out, WordBuf& in, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut, bool doMul3, bool doLL) {
   // leadOut = LEAD_MIDDLE is not supported (slower than LEAD_WIDTH)
   assert(leadOut != LEAD_MIDDLE);
   // LL does not do Mul3
@@ -2801,7 +2813,7 @@ void Gpu::square(Buffer<Word>& out, Buffer<Word>& in, enum LEAD_TYPE leadIn, enu
   }
 }
 
-u64 Gpu::squareLoop(Buffer<Word>& out, Buffer<Word>& in, u64 from, u64 to, bool doTailMul3) {
+u64 Gpu::squareLoop(WordBuf& out, WordBuf& in, u64 from, u64 to, bool doTailMul3) {
   assert(from < to);
   enum LEAD_TYPE leadIn = LEAD_NONE;
   for (u64 k = from; k < to; ++k) {
@@ -2817,7 +2829,7 @@ u64 Gpu::squareLoop(Buffer<Word>& out, Buffer<Word>& in, u64 from, u64 to, bool 
 // the carries into the next group) until no group carries out.  The value does not change.  At low bits per word (type 53) a carry
 // commonly survives the 16 words of a group; one or two rounds normally finish the job.  The round cap only guards against a value whose
 // carry would travel forever (all words at the end of their range); the compare then sees the un-normalized words, as before.
-void Gpu::canonicalize(Buffer<Word>& buf) {
+void Gpu::canonicalize(WordBuf& buf) {
   for (int round = 0; round < 64; ++round) {
     carryNorm(buf);
     int allZero = 0;
@@ -2828,7 +2840,7 @@ void Gpu::canonicalize(Buffer<Word>& buf) {
   }
 }
 
-bool Gpu::isEqual(Buffer<Word>& in1, Buffer<Word>& in2) {
+bool Gpu::isEqual(WordBuf& in1, WordBuf& in2) {
   canonicalize(in1);
   canonicalize(in2);
   kernIsEqual(in1, in2);
@@ -2838,7 +2850,7 @@ bool Gpu::isEqual(Buffer<Word>& in1, Buffer<Word>& in2) {
   return isEq;
 }
 
-u64 Gpu::bufResidue(Buffer<Word> &buf) {
+u64 Gpu::bufResidue(WordBuf& buf) {
   // readResidue reads the 32 words below word 0 (they only supply the carry into it) and the 96 words from word 0 up.  At 1 bit per
   // word (the lowest bpw of FFT32) those are 96 bits, enough for the 64 of the result; 32 words were only 53 bits at 1.67 bpw.
   canonicalize(buf);        // a carry held in an un-normalized word below the words read would be missed
@@ -2987,7 +2999,8 @@ void Gpu::selftestTrig() {
     for (int w = 0; std::cmp_less(w, WHATS.size()); ++w) {
       const int what = w;
       testTime(what, bufCarry);
-      vector<i64> const times = bufCarry.read(4096 * 2);
+      auto const timesView = bufCarry.mapReadViaStaging(stagingWords, 4096 * 2);
+      std::span<const i64> const times = timesView.span();
       [[maybe_unused]] i64 const prev = 0;
       u64 min = -1;
       u64 sum = 0;
@@ -4228,7 +4241,7 @@ Words certFlipped(Words x) {
 
 // Check the CERT block that has just ended at squaring k (see isCERT).  On entry bufData holds u_m, bufCheck holds
 // P = u_0 * ... * u_{m-1} and u0 holds u_0.  bufCheck is consumed, bufData is kept.
-bool Gpu::certVerify(Buffer<Word>& u0, Buffer<Word>& sum1, u32 L, [[maybe_unused]] u64 k) {
+bool Gpu::certVerify(WordBuf& u0, WordBuf& sum1, u32 L, [[maybe_unused]] u64 k) {
   // checksum 1 = P * u_m
   sum1 << bufData;
   modMul(sum1, bufCheck);
@@ -4300,8 +4313,8 @@ CERTResult Gpu::isCERT(const Task& task) {
 
   // Sized as bufData (makeBufVector's buffers are larger when the words are 32-bit), so that they can be copied to and from it
   u32 const wordBufSize = N * fft.WordSize / sizeof(Word);
-  Buffer<Word> u0{profile.make("certU0"), &queue, wordBufSize};
-  Buffer<Word> sum1{profile.make("certSum1"), &queue, wordBufSize};
+  WordBuf u0{profile.make("certU0"), &queue, wordBufSize};
+  WordBuf sum1{profile.make("certSum1"), &queue, wordBufSize};
 
   Saver<CERTState> saver{E, 1000, args.nSavefiles};
   u32 nErrors = 0;
@@ -4402,7 +4415,7 @@ CERTResult Gpu::isCERT(const Task& task) {
 #ifdef PRPLL_CERT_FAULTS
         if (fault) {
           fault->fired = true;
-          Buffer<Word>& target = fault->kind == "check" ? bufCheck : bufData;
+          WordBuf& target = fault->kind == "check" ? bufCheck : bufData;
           Words const x = readAndCompress(target);
           writeIn(target, certFlipped(x));
           log("TEST FAULT %s at %u: %016" PRIx64 " -> %016" PRIx64 "\n", fault->kind.c_str(), k, residue(x), bufResidue(target));
@@ -4488,8 +4501,8 @@ Words Gpu::expExp2(const Words& A, u32 n) {
 
   // Sized as bufData (makeBufVector's buffers are larger when the words are 32-bit), so that they can be copied to and from it
   u32 const wordBufSize = N * fft.WordSize / sizeof(Word);
-  Buffer<Word> u0{timeBufVect, &queue, wordBufSize};
-  Buffer<Word> sum1{timeBufVect, &queue, wordBufSize};
+  WordBuf u0{timeBufVect, &queue, wordBufSize};
+  WordBuf sum1{timeBufVect, &queue, wordBufSize};
 
   Saver<ProofVerifyState> saver{E, 1000, args.nSavefiles};
   u32 nErrors = 0;
@@ -4579,7 +4592,7 @@ Words Gpu::expExp2(const Words& A, u32 n) {
 #ifdef PRPLL_CERT_FAULTS
         if (fault) {
           fault->fired = true;
-          Buffer<Word>& target = fault->kind == "check" ? bufCheck : bufData;
+          WordBuf& target = fault->kind == "check" ? bufCheck : bufData;
           Words const x = readAndCompress(target);
           writeIn(target, certFlipped(x));
           log("TEST FAULT %s at %u: %016" PRIx64 " -> %016" PRIx64 "\n", fault->kind.c_str(), k, residue(x), bufResidue(target));
@@ -4688,7 +4701,7 @@ Words times4(const Words& x, u64 E) {
 // Check the P-1 stage 1 block that has just ended (see pm1Stage1).  On entry bufData holds u_m, bufCheck holds P = u_0 * ... * u_{m-1}
 // and u0 holds u_0; C is the sum of the L-bit exponent chunks of the block.  bpow holds 3^(2^bpowL) and is recomputed when L
 // differs.  bufCheck is consumed, bufData is kept.
-bool Gpu::pm1Verify(Buffer<Word>& u0, Buffer<Word>& alt, Buffer<Word>& bpow, Buffer<Word>& sum1, u32& bpowL, u32 L, const vector<u32>& C) {
+bool Gpu::pm1Verify(WordBuf& u0, WordBuf& alt, WordBuf& bpow, WordBuf& sum1, u32& bpowL, u32 L, const vector<u32>& C) {
   u64 const H = pm1::shiftRight64(C, L);
 
   // alt = u_0 * 3^(H * 2^L)
@@ -4765,10 +4778,10 @@ PM1Result Gpu::pm1Stage1(const Task& task, Gcd& gcd) {
 
   // Sized as bufData (makeBufVector's buffers are larger when the words are 32-bit), so that they can be copied to and from it
   u32 const wordBufSize = N * fft.WordSize / sizeof(Word);
-  Buffer<Word> u0{profile.make("pm1U0"), &queue, wordBufSize};
-  Buffer<Word> alt{profile.make("pm1Alt"), &queue, wordBufSize};
-  Buffer<Word> bpow{profile.make("pm1Pow"), &queue, wordBufSize};
-  Buffer<Word> sum1{profile.make("pm1Sum1"), &queue, wordBufSize};
+  WordBuf u0{profile.make("pm1U0"), &queue, wordBufSize};
+  WordBuf alt{profile.make("pm1Alt"), &queue, wordBufSize};
+  WordBuf bpow{profile.make("pm1Pow"), &queue, wordBufSize};
+  WordBuf sum1{profile.make("pm1Sum1"), &queue, wordBufSize};
   u32 bpowL = 0;
 
   bool const useJacobi = args.value("PM1_JACOBI", 0) > 0;
@@ -4893,7 +4906,7 @@ PM1Result Gpu::pm1Stage1(const Task& task, Gcd& gcd) {
 #ifdef PRPLL_PM1_FAULTS
         if (fault) {
           fault->fired = true;
-          Buffer<Word>& target = fault->kind == "check" ? bufCheck : bufData;
+          WordBuf& target = fault->kind == "check" ? bufCheck : bufData;
           Words x = readAndCompress(target);
           u64 const before = residue(x);
           if (fault->kind == "square") { x = times4(x, E); } else { x[3] ^= 1u << 7; }

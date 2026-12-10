@@ -2,6 +2,7 @@
 
 #include "File.h"
 #include "clwrap.h"
+#include "log.h"
 #include "fs.h"
 
 #include <cmath>
@@ -528,6 +529,13 @@ cl_mem makeBuf_(cl_context context, unsigned kind, size_t size, const void *ptr)
   return buf;
 }
 
+void* mapBuf(cl_queue q, cl_mem buf, size_t size, cl_map_flags mapFlags, size_t offsetBytes, bool blocking) {
+  int err = CL_SUCCESS;
+  void* ptr = clEnqueueMapBuffer(q, buf, blocking, mapFlags, offsetBytes, size, 0, nullptr, nullptr, &err);
+  CHECK2(err, "clEnqueueMapBuffer");
+  return ptr;
+}
+
 void* mapBuf(cl_queue q, cl_mem buf, size_t size) {
   int err;
   void* const ptr = clEnqueueMapBuffer(q, buf, true, CL_MAP_READ | CL_MAP_WRITE, 0, size, 0, nullptr, nullptr, &err);
@@ -535,7 +543,9 @@ void* mapBuf(cl_queue q, cl_mem buf, size_t size) {
   return ptr;
 }
 
-void unmapBuf(cl_queue q, cl_mem buf, void* ptr) { CHECK1(clEnqueueUnmapMemObject(q, buf, ptr, 0, nullptr, nullptr)); }
+void unmapBuf(cl_queue queue, cl_mem buf, void* mappedPtr) {
+  CHECK2(clEnqueueUnmapMemObject(queue, buf, mappedPtr, 0, nullptr, nullptr), "clEnqueueUnmapMemObject");
+}
 
 cl_queue makeQueue(cl_device_id d, cl_context c, bool isProfile) {
   int err;
@@ -556,43 +566,38 @@ cl_queue makeQueue(cl_device_id d, cl_context c, bool isProfile) {
 void flush( cl_queue q) { CHECK1(clFlush(q)); }
 void finish(cl_queue q) { CHECK1(clFinish(q)); }
 
-EventHolder run(cl_queue queue, cl_kernel kernel,
-                size_t groupSizeX, size_t workSizeX, size_t workSizeY,
-                vector<cl_event>&& waits,
-                const string &name, bool genEvent) {
+EventHolder run(cl_queue queue, cl_kernel kernel, size_t groupSizeX, size_t workSizeX, size_t workSizeY, vector<cl_event>&& waits, const string &name, bool genEvent) {
   cl_event event{};
   size_t workSizes[2] = {workSizeX, workSizeY};
   size_t groupSizes[2] = {groupSizeX, 1};
-  CHECK2(clEnqueueNDRangeKernel(queue, kernel, workSizeY == 1 ? 1 : 2, nullptr, workSizes, groupSizes,
-                                u32(waits.size()), waits.empty() ? 0 : waits.data(), genEvent ? &event : nullptr),
-         name.c_str());
+  CHECK2(clEnqueueNDRangeKernel(queue, kernel, workSizeY == 1 ? 1 : 2, nullptr, workSizes, groupSizes, u32(waits.size()), waits.empty() ? 0 : waits.data(), genEvent ? &event : nullptr), name.c_str());
   return genEvent ? EventHolder{event} : EventHolder{};
 }
 
-EventHolder read(cl_queue queue, vector<cl_event>&& waits,
-                 bool blocking, cl_mem buf, size_t size, void *data, bool genEvent) {
+EventHolder read(cl_queue queue, vector<cl_event>&& waits, bool blocking, cl_mem buf, size_t size, void *data, bool genEvent) {
   size_t const start = 0;
   cl_event event{};
-  CHECK1(clEnqueueReadBuffer(queue, buf, blocking, start, size, data,
-                             u32(waits.size()), waits.empty() ? nullptr : waits.data(), genEvent ? &event : nullptr));
+  CHECK1(clEnqueueReadBuffer(queue, buf, blocking, start, size, data, u32(waits.size()), waits.empty() ? nullptr : waits.data(), genEvent ? &event : nullptr));
   return genEvent ? EventHolder{event} : EventHolder{};
 }
 
-EventHolder write(cl_queue queue, vector<cl_event>&& waits,
-                  bool blocking, cl_mem buf, size_t size, const void *data, bool genEvent) {
+EventHolder write(cl_queue queue, vector<cl_event>&& waits, bool blocking, cl_mem buf, size_t size, const void *data, bool genEvent) {
   size_t const start = 0;
   cl_event event{};
-  CHECK1(clEnqueueWriteBuffer(queue, buf, blocking, start, size, data,
-                              u32(waits.size()), waits.empty() ? nullptr : waits.data(), genEvent ? &event : nullptr));
+  CHECK1(clEnqueueWriteBuffer(queue, buf, blocking, start, size, data, u32(waits.size()), waits.empty() ? nullptr : waits.data(), genEvent ? &event : nullptr));
   return genEvent ? EventHolder{event} : EventHolder{};
 }
 
 EventHolder copyBuf(cl_queue queue, vector<cl_event>&& waits,
                     const cl_mem src, cl_mem dst, size_t size, bool genEvent) {
   cl_event event{};
-  CHECK1(clEnqueueCopyBuffer(queue, src, dst, 0, 0, size,
-                             u32(waits.size()), waits.empty() ? nullptr : waits.data(), genEvent ? &event : nullptr));
+  CHECK1(clEnqueueCopyBuffer(queue, src, dst, 0, 0, size, u32(waits.size()), waits.empty() ? nullptr : waits.data(), genEvent ? &event : nullptr));
   return genEvent ? EventHolder{event} : EventHolder{};
+}
+
+void copyBufOffset(cl_command_queue queue, cl_mem src, cl_mem dst, CopyDesc desc) {
+  if (desc.bytes == 0) [[unlikely]] return;
+  CHECK2(clEnqueueCopyBuffer(queue, src, dst, desc.srcOffsetBytes, desc.dstOffsetBytes, desc.bytes, 0, nullptr, nullptr), "clEnqueueCopyBuffer");
 }
 
 EventHolder fillBuf(cl_queue q, vector<cl_event>&& waits,

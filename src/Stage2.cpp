@@ -35,6 +35,8 @@
 
 #include "File.h"
 
+#include <array>
+#include <bit>
 #include <cinttypes>
 #include <memory>
 #include <cstring>
@@ -102,24 +104,24 @@ class Stage2Run {
   size_t const bufSize;            // doubles
   size_t const wordSize;           // Words of a residue buffer
 
-  vector<Buffer<double>> table;    // B_n, Low
+  vector<FftBuf> table;    // B_n, Low
   vector<u64> tableSums;
-  Buffer<double> lowA, lowG;
-  Buffer<double> midC;             // C_k in the fftMidIn state (the tail kernels' first operand)
-  Buffer<Word> wA, acc;            // wA:  scratch (the table build's x^(n^2), words of the long carry)
-  Buffer<Word>& wC;                // C_k's words (startK, the long carry):  the Gpu's bufData
-  Buffer<Word>& accDup;            // the acc of a duplicated block, and the scratch wS:  the Gpu's bufCheck
-  Buffer<Word>& wS;
+  FftBuf lowA, lowG;
+  FftBuf midC;             // C_k in the fftMidIn state (the tail kernels' first operand)
+  WordBuf wA, acc;            // wA:  scratch (the table build's x^(n^2), words of the long carry)
+  WordBuf& wC;                // C_k's words (startK, the long carry):  the Gpu's bufData
+  WordBuf& accDup;            // the acc of a duplicated block, and the scratch wS:  the Gpu's bufCheck
+  WordBuf& wS;
   pm1::Stage2Window win;           // the items of the current window
 
   // ROE of every carry since the table was built:  the count, max, and sums for the mean and sd
   double roeN = 0, roeMax = 0, roeSum = 0, roeSum2 = 0;
 
-  Buffer<double> big(const char* name) { return Buffer<double>{g.profile.make(name), &g.queue, bufSize}; }
-  Buffer<Word> words(const char* name) { return Buffer<Word>{g.profile.make(name), &g.queue, wordSize}; }
+  FftBuf big(const char* name) { return FftBuf{g.profile.make(name), &g.queue, bufSize}; }
+  WordBuf words(const char* name) { return WordBuf{g.profile.make(name), &g.queue, wordSize}; }
 
   // out := in, fully forward transformed
-  void toLow(Buffer<double>& out, Buffer<Word>& in) {
+  void toLow(FftBuf& out, WordBuf& in) {
     g.fftP(g.buf1, in);
     g.fftMidIn(g.buf1);
     g.fftHin(out, g.buf1);
@@ -127,14 +129,14 @@ class Stage2Run {
   }
 
   // out := in, forward transformed to the fftMidIn state (the tail kernels' first operand)
-  void toMidIn(Buffer<double>& out, Buffer<Word>& in) {
+  void toMidIn(FftBuf& out, WordBuf& in) {
     g.fftP(out, in);               // in place to out, else to buf3, which fftMidIn reads
     g.fftMidIn(out);
     g.replay();
   }
 
   // io *= low
-  void mulLow(Buffer<Word>& io, Buffer<double>& low) {
+  void mulLow(WordBuf& io, FftBuf& low) {
     g.fftP(g.buf1, io);
     g.fftMidIn(g.buf1);
     g.tailMulLow(g.buf1, low);
@@ -145,20 +147,20 @@ class Stage2Run {
   }
 
   // The sum of the buffer as the kernels' Word (WordSize bytes, signed), all of it
-  u64 sumOf(Buffer<double>& buf) {
+  u64 sumOf(FftBuf& buf) {
     g.bufSumOut.zero();
-    g.sum64(g.bufSumOut, u32(bufSize * sizeof(double) / g.fft.WordSize), reinterpret_cast<Buffer<Word>&>(buf));
+    g.sum64(g.bufSumOut, u32(bufSize * sizeof(double) / g.fft.WordSize), reinterpret_cast<WordBuf&>(buf));
     return g.bufSumOut.read()[0];
   }
 
-  vector<u32> read(Buffer<Word>& buf) {
+  vector<u32> read(WordBuf& buf) {
     vector<u32> w = g.readAndCompress(buf);
     if (w.empty()) { w = makeWords(g.E, 0); }    // readChecked marks an all-zero buffer by an empty vector
     return w;
   }
 
   // buf := x^e
-  void power(Buffer<Word>& buf, u64 e) {
+  void power(WordBuf& buf, u64 e) {
     g.writeIn(buf, x);
     g.exponentiate(buf, e);
   }
@@ -225,10 +227,10 @@ public:
     toMidIn(midC, wS);             // S_1 = x^8
     g.writeIn(wA, x);              // R_1 = x
     u32 const last = plan.ns.back();
-    Buffer<double>* r = nullptr;   // R_n, Low
+    FftBuf* r = nullptr;   // R_n, Low
     for (u32 n = 1, i = 0; ; n += 2) {
       bool const entry = i < nT && plan.ns[i] == n;
-      Buffer<double>& low = entry ? table[i] : lowA;
+      FftBuf& low = entry ? table[i] : lowA;
       if (n == 1 || n == last) {   // from words (x, and the last product's)
         toLow(low, wA);
         if (entry) { toLow(lowA, wA); }
@@ -266,28 +268,37 @@ public:
   // first buffer that does not hold the pattern, or nT.  On the XTX (ROCm) a table that overfilled the memory gave a wrong entry when its
   // buffers were first written by the table build; touched by this test first, the same table held its values (but ran 15% slower).
   u32 memoryTest() {
-    vector<double> pattern(bufSize);
-    for (size_t j = 0; j < bufSize; ++j) {
-      u64 const v = (u64(j) + 1) * 0x9E3779B97F4A7C15ull;
-      memcpy(&pattern[j], &v, sizeof(v));
-    }
-    // sumOf's sum:  of signed WordSize-byte values
     u64 expected = 0;
-    const char* bytes = reinterpret_cast<const char*>(pattern.data());
-    for (size_t j = 0; j < bufSize * sizeof(double); j += g.fft.WordSize) {
-      if (g.fft.WordSize == 4) { i32 w; memcpy(&w, bytes + j, 4); expected += u64(i64(w)); }
-      else { i64 w; memcpy(&w, bytes + j, 8); expected += u64(w); }
+    {
+      PinnedHostBuffer<double> stage{g.queue.clContext(), bufSize};
+      {
+        auto view = g.queue.mapWriteStaging(stage, bufSize);
+        double* dst = view.data();
+        const bool isWord32 = (g.fft.WordSize == 4);
+        for (size_t j = 0; j < bufSize; ++j) {
+          u64 const v = (u64(j) + 1) * 0x9E3779B97F4A7C15ull;
+          std::memcpy(&dst[j], &v, sizeof(v));  // Avoids sNaN canonicalization in FP regs
+          if (isWord32) {
+            auto [lo, hi] = std::bit_cast<std::array<i32, 2>>(v);
+            expected += u64(i64(lo)) + u64(i64(hi));
+          } else {
+            expected += v;
+          }
+        }
+      }  // Unmaps before DMA/blit starts
+      g.queue.copyBuf(stage.get(), lowA.get(), CopyDesc{
+          .srcOffsetBytes = 0,
+          .dstOffsetBytes = 0,
+          .bytes          = bufSize * sizeof(double),
+      });
+      g.queue.finish();  // Drains copy before `stage` is destroyed (also replaces the finish() below)
     }
-    lowA.write(pattern);
-    // Each copy timed:  Windows (WDDM) pages GPU memory out to system RAM when the device is overcommitted, and the values hold, so only
-    // the time shows it.  SPILL_RUN copies in a row that take SPILL_FACTOR times the median of the first SPILL_BASE (and at least
-    // SPILL_MIN_SECS) limit the table to the first of them.
+
     constexpr u32 SPILL_BASE = 8, SPILL_RUN = 3;
     constexpr double SPILL_FACTOR = 10, SPILL_MIN_SECS = 0.002;
     vector<double> firstSecs;
     double baseSecs = 0;
     u32 nSlow = 0;
-    g.queue.finish();
     Timer timer;
     for (u32 i = 0; i < nT; ++i) {
       table[i] << lowA;
@@ -373,7 +384,7 @@ public:
   // a *= A_k - B_r for the table entries `idx`, as a chain through carryFused.  The chain starts from a's words or, fromParked, from the
   // fftMidIn state of the previous block's chain, left in buf1 (stepK does not use buf1); park:  it ends so, leaving a's words stale,
   // else it ends in a's words.  A block without items does nothing (it can't be parked into or out of).  Returns the multiplications.
-  u32 block(const vector<u32>& idx, Buffer<Word>& a, bool fromParked = false, bool park = false) {
+  u32 block(const vector<u32>& idx, WordBuf& a, bool fromParked = false, bool park = false) {
     u32 const total = idx.size();
     assert(total || (!fromParked && !park));
     if (total && !fromParked) {
@@ -402,9 +413,9 @@ public:
   // works on a copy in buf2 (free between the Gpu's own operations).  buf1 is not used:  it may hold the parked accumulator chain
   // (block).  toWords:  the first product to these words instead (no out), and no second product (mul null).  check:  out a second time
   // into lowA (buildTable; low, which may be lowA, has been read by then).
-  void stepC(Buffer<double>& low, Buffer<double>* out, Buffer<double>* mul, Buffer<Word>* toWords = nullptr, bool check = false) {
+  void stepC(FftBuf& low, FftBuf* out, FftBuf* mul, WordBuf* toWords = nullptr, bool check = false) {
     g.replay();
-    Buffer<double>& t = g.buf2;
+    FftBuf& t = g.buf2;
     if (g.in_place) {
       t << midC;
       g.tailMulLow(t, low);

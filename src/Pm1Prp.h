@@ -108,10 +108,10 @@ private:
 
   // GPU buffers, only while accumulating
   std::optional<AllocTrac::Allowance> allowance;
-  vector<Buffer<Word>> bucket;
+  vector<DeviceBuffer<Word>> bucket;
   vector<bool> touched;       // a bucket not touched is 1
-  std::unique_ptr<Buffer<Word>> u0;
-  vector<Buffer<Word>> temp;
+  std::unique_ptr<DeviceBuffer<Word>> u0;
+  vector<DeviceBuffer<Word>> temp;
 
   u32 chooseL(u64 bitsLeft, u64 itersLeft, u64 maxBufs) const;
   bool alloc(u64 fromK);
@@ -120,9 +120,9 @@ private:
   u32 windowAt(u64 w) const;
   void mulInto(Val& a, const Val& b);
   // A running product of the fold:  r and x (1 while rOne / xOne), spare a free buffer, live:  buf1 holds r's transform
-  struct Chain { Buffer<Word>* r; Buffer<Word>* spare; Buffer<Word>* x; bool rOne = true, xOne = true, live = false; };
+  struct Chain { DeviceBuffer<Word>* r; DeviceBuffer<Word>* spare; DeviceBuffer<Word>* x; bool rOne = true, xOne = true, live = false; };
   void chainStep(Chain& c, u32 v, bool withX);
-  bool same(Buffer<Word>& a, Buffer<Word>& b);
+  bool same(DeviceBuffer<Word>& a, DeviceBuffer<Word>& b);
   bool fold(u64 k, Words& out);
   Outcome finish(u64 k, u64 prp64);
   void giveUp(const string& why, u64 k = u64(-1), u64 prp64 = 0);

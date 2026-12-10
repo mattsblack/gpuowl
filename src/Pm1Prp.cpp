@@ -58,7 +58,7 @@ bool faultAt(u64 k, const char* kind) {
 
 // A residue that may be 1 without a buffer write:  the fold's running products start as 1
 struct Pm1Prp::Val {
-  Buffer<Word>& buf;
+  WordBuf& buf;
   bool one = true;
 };
 
@@ -155,7 +155,7 @@ bool Pm1Prp::alloc(u64 fromK) {
     TimeInfo* const t = gpu.profile.make("pm1Bucket");
     bucket.reserve(nBuckets);
     for (u32 i = 0; i < nBuckets; ++i) { bucket.emplace_back(t, &gpu.queue, wordBufSize); }
-    u0 = std::make_unique<Buffer<Word>>(gpu.profile.make("pm1U0"), &gpu.queue, wordBufSize);
+    u0 = std::make_unique<WordBuf>(gpu.profile.make("pm1U0"), &gpu.queue, wordBufSize);
     // The fold's buffers:  allocated now so that a fold can't run out of memory
     for (u32 i = 0; i < TEMP_BUFS; ++i) { temp.emplace_back(t, &gpu.queue, wordBufSize); }
   } catch (const std::bad_alloc&) {
@@ -368,7 +368,7 @@ void Pm1Prp::mulInto(Val& a, const Val& b) {
   }
 }
 
-bool Pm1Prp::same(Buffer<Word>& a, Buffer<Word>& b) {
+bool Pm1Prp::same(WordBuf& a, WordBuf& b) {
   if (gpu.isEqual(a, b)) { return true; }
   // The word representation of a residue is not unique; compare the values before calling it an error
   Words const x = gpu.readAndCompress(a);
@@ -439,7 +439,7 @@ bool Pm1Prp::fold(u64 k, Words& out) {
   mulInto(z, x);
   mulInto(z, x2);
   mulInto(z, r);
-  Buffer<Word>& tPow = *bottom.spare;
+  WordBuf& tPow = *bottom.spare;
   tPow << r.buf;
   gpu.squareLoop(tPow, 0, L);
   if (z.one || !same(z.buf, tPow)) {
@@ -452,16 +452,16 @@ bool Pm1Prp::fold(u64 k, Words& out) {
   assert(end > k && end - k <= L);
   Val lhs{tPow, false};
   mulInto(lhs, Val{*u0, false});
-  Buffer<Word>& uEnd = r2.buf;
+  WordBuf& uEnd = r2.buf;
   uEnd << gpu.bufData;
   gpu.squareLoop(uEnd, 0, end - k);
   Val rhs{uEnd, false};
   mulInto(rhs, r);
   if (!X.empty()) {
-    Buffer<Word>& xp = z.buf;
+    WordBuf& xp = z.buf;
     gpu.writeIn(xp, X);
     mulInto(lhs, Val{xp, false});
-    Buffer<Word>& xPow = x2.buf;
+    WordBuf& xPow = x2.buf;
     xPow << xp;
     gpu.squareLoop(xPow, 0, L);
     mulInto(rhs, Val{xPow, false});

@@ -68,9 +68,9 @@ public:
   }
 
 private:
-  template<typename T> void setArgs(int pos, const shared_ptr<Buffer<T>>& buf) { setArgs(pos, buf->get()); }
-  template<typename T> void setArgs(int pos, const Buffer<T>* buf) { setArgs(pos, buf->get()); }
-  template<typename T> void setArgs(int pos, const Buffer<T>& buf) { setArgs(pos, buf.get()); }
+  template<DeviceElement T, BufMode Mode> void setArgs(int pos, const shared_ptr<Buffer<T, Mode>>& buf) { setArgs(pos, buf->get()); }
+  template<DeviceElement T, BufMode Mode> void setArgs(int pos, const Buffer<T, Mode>* buf) { setArgs(pos, buf->get()); }
+  template<DeviceElement T, BufMode Mode> void setArgs(int pos, const Buffer<T, Mode>& buf) { setArgs(pos, buf.get()); }
 
   void setArgs(int pos, cl_mem arg) {
     if (kernel) {

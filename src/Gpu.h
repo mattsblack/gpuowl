@@ -30,8 +30,10 @@ class Signal;
 class ProofSet;
 class Gcd;
 
-using TrigBuf = Buffer<double2>;
+using TrigBuf = ReadOnlyBuffer<double2>;
 using TrigPtr = shared_ptr<TrigBuf>;
+using WordBuf = DeviceBuffer<Word>;
+using FftBuf  = DeviceBuffer<double>;
 
 inline u64 residue(const Words& words) { return (u64(words[1]) << 32) | words[0]; }
 
@@ -246,30 +248,31 @@ private:
 
   // Weights and the "bigWord bits" are only needed for FP64 and FP32 FFTs
   Weights weights;
-  Buffer<double> bufConstWeights;
-  Buffer<double> bufWeights;
+  ReadOnlyBuffer<double> bufConstWeights;
+  ReadOnlyBuffer<double> bufWeights;
 
   // "integer word" buffers. These are "small buffers": N x int.
-  Buffer<Word> bufData;   // Main int buffer with the words.
-  Buffer<Word> bufAux;    // Auxiliary int buffer, used in transposing data in/out and in check.
-  Buffer<Word> bufCheck;  // Buffers used with the error check.
-  Buffer<Word> bufStage;  // The check buffer at a log, in logical order, while copyQueue reads it (see startStageRead)
+  WordBuf bufData;   // Main int buffer with the words.
+  WordBuf bufAux;    // Auxiliary int buffer, used in transposing data in/out and in check.
+  WordBuf bufCheck;  // Buffers used with the error check.
+  WordBuf bufStage;  // The check buffer at a log, in logical order, while copyQueue reads it (see startStageRead)
 
   // Carry buffers, used in carry and fusedCarry.
-  Buffer<i64> bufCarry;  // Carry shuttle.
-  Buffer<int> bufReady;  // Per-group ready flag for stairway carry propagation.
+  DeviceBuffer<i64> bufCarry;  // Carry shuttle.
+  DeviceBuffer<int> bufReady;  // Per-group ready flag for stairway carry propagation.
 
   // Small aux buffers.
-  Buffer<Word> bufSmallOut;
-  Buffer<u64> bufSumOut;
-  Buffer<u64> bufStageSum;
+  WordBuf bufSmallOut;
+  HostReadBuffer<u64> bufSumOut;
+  HostReadBuffer<u64> bufStageSum;
   Buffer<int> bufTrue;
-  Buffer<float> bufROE; // The round-off error ("ROE"), one float element per iteration.
-  Buffer<float> bufStatsCarry;
+  HostReadBuffer<float> bufROE; // The round-off error ("ROE"), one float element per iteration.
+  HostReadBuffer<float> bufStatsCarry;
 
   // startStageRead's destination in page-locked host memory, and whether its read is still to be collected by finishStageRead
   HostBuffer<Word> hostStage;
   HostBuffer<u64> hostStageSum;
+  mutable PinnedHostBuffer<Word> stagingWords;
   EventHolder stageRead;
   bool stageReadPending{false};
 
@@ -280,9 +283,9 @@ private:
   vector<u32> mulRoePos;
 
   // Auxilliary big buffers
-  Buffer<double> buf1;
-  Buffer<double> buf2;
-  Buffer<double> buf3;
+  FftBuf buf1;
+  FftBuf buf2;
+  FftBuf buf3;
 
   unsigned statsBits;
   TimeInfo* timeBufVect;
@@ -291,7 +294,7 @@ private:
 
   enum BOTTOM_HALF_KERNELS {KMIDIN, KFFTHIN, KTAILSQUARE, KTAILMUL, KTAILMULLOW, KTAILMULDELTA, KMIDOUT, KFFTW};
   vector<enum BOTTOM_HALF_KERNELS> recorded_kernels;
-  vector<Buffer<double> *> recorded_kernel_args;
+  vector<FftBuf*> recorded_kernel_args;
 
   bool use_graphs;
   Graph graph_square[8];
@@ -304,58 +307,58 @@ private:
   void replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Queue *q = nullptr, int base = 0, int kernelsToExecuteX = 0, int kernelsToExecuteY = 1);
   int replay_next_arg(enum BOTTOM_HALF_KERNELS kern, int arg);
 
-  void fftP(Buffer<double>& out, Buffer<double>& in) { fftP(out, reinterpret_cast<Buffer<Word>&>(in)); }
-  void fftP(Buffer<double>& out, Buffer<Word>& in);
-  void fftMidIn(Buffer<double>& buf);
-  void fftMidOut(Buffer<double>& buf);
-  void fftHin(Buffer<double>& out, Buffer<double>& in);
-  void tailSquare(Buffer<double>& buf);
-  void tailMul(Buffer<double>& buf, Buffer<double>& in2);
-  void tailMulLow(Buffer<double>& buf, Buffer<double>& in2);
-  void tailMulDelta(Buffer<double>& buf, Buffer<double>& a, Buffer<double>& b);   // tailMulLow(buf, a - b)
-  void fftW(Buffer<double>& out, Buffer<double>& in);
-  void carryA(Buffer<double>& out, Buffer<double>& in) { carryA(reinterpret_cast<Buffer<Word>&>(out), in); }
-  void carryA(Buffer<Word>& out, Buffer<double>& in);
-  void carryM(Buffer<Word>& out, Buffer<double>& in);
-  void carryLL(Buffer<Word>& out, Buffer<double>& in);
-  void carryFused(Buffer<double>& buf);
-  void carryFusedMul(Buffer<double>& buf);
-  void carryFusedLL(Buffer<double>& buf);
+  void fftP(FftBuf& out, FftBuf& in) { fftP(out, reinterpret_cast<WordBuf&>(in)); }
+  void fftP(FftBuf& out, WordBuf& in);
+  void fftMidIn(FftBuf& buf);
+  void fftMidOut(FftBuf& buf);
+  void fftHin(FftBuf& out, FftBuf& in);
+  void tailSquare(FftBuf& buf);
+  void tailMul(FftBuf& buf, FftBuf& in2);
+  void tailMulLow(FftBuf& buf, FftBuf& in2);
+  void tailMulDelta(FftBuf& buf, FftBuf& a, FftBuf& b);   // tailMulLow(buf, a - b)
+  void fftW(FftBuf& out, FftBuf& in);
+  void carryA(FftBuf& out, FftBuf& in) { carryA(reinterpret_cast<WordBuf&>(out), in); }
+  void carryA(WordBuf& out, FftBuf& in);
+  void carryM(WordBuf& out, FftBuf& in);
+  void carryLL(WordBuf& out, FftBuf& in);
+  void carryFused(FftBuf& buf);
+  void carryFusedMul(FftBuf& buf);
+  void carryFusedLL(FftBuf& buf);
 
-  vector<Word> readWords(Buffer<Word> &buf);
-  void writeWords(Buffer<Word>& buf, vector<Word> &words);
+  vector<Word> readWords(WordBuf& buf);
+  void writeWords(WordBuf& buf, vector<Word> &words);
 
   vector<Word> fromGpuWords(const Word* p, size_t n);
-  void writeIn(Buffer<Word>& buf, vector<Word>&& words);
+  void writeIn(WordBuf& buf, vector<Word>&& words);
 
   enum LEAD_TYPE {LEAD_NONE = 0, LEAD_WIDTH = 1, LEAD_MIDDLE = 2};
 
-  void square(Buffer<Word>& out, Buffer<Word>& in, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut, bool doMul3 = false, bool doLL = false);
-  void square(Buffer<Word>& io) { square(io, io, LEAD_NONE, LEAD_NONE, false, false); }
-  void squareCERT(Buffer<Word>& io, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut) { square(io, io, leadIn, leadOut, false, false); }
-  bool certVerify(Buffer<Word>& u0, Buffer<Word>& sum1, u32 L, u64 k);
-  void squareLL(Buffer<Word>& io, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut) { square(io, io, leadIn, leadOut, false, true); }
+  void square(WordBuf& out, WordBuf& in, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut, bool doMul3 = false, bool doLL = false);
+  void square(WordBuf& io) { square(io, io, LEAD_NONE, LEAD_NONE, false, false); }
+  void squareCERT(WordBuf& io, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut) { square(io, io, leadIn, leadOut, false, false); }
+  bool certVerify(WordBuf& u0, WordBuf& sum1, u32 L, u64 k);
+  void squareLL(WordBuf& io, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut) { square(io, io, leadIn, leadOut, false, true); }
 
-  u64 squareLoop(Buffer<Word>& out, Buffer<Word>& in, u64 from, u64 to, bool doTailMul3);
-  u64 squareLoop(Buffer<Word>& io, u64 from, u64 to) { return squareLoop(io, io, from, to, false); }
+  u64 squareLoop(WordBuf& out, WordBuf& in, u64 from, u64 to, bool doTailMul3);
+  u64 squareLoop(WordBuf& io, u64 from, u64 to) { return squareLoop(io, io, from, to, false); }
 
-  void canonicalize(Buffer<Word>& buf);
-  bool isEqual(Buffer<Word>& bufCheck, Buffer<Word>& bufAux);
-  u64 bufResidue(Buffer<Word>& buf);
+  void canonicalize(WordBuf& buf);
+  bool isEqual(WordBuf& bufCheck, WordBuf& bufAux);
+  u64 bufResidue(WordBuf& buf);
   
   vector<u32> writeBase(const vector<u32> &v);
   
-  void exponentiate(Buffer<Word>& bufInOut, u64 exp);
+  void exponentiate(WordBuf& bufInOut, u64 exp);
 
   void writeState(u64 k, const vector<u32>& check, u32 blockSize);
 
   // does either carrryFused() or the expanded version depending on useLongCarry
-  void doCarry(Buffer<double>& in, Buffer<Word>& wordBuf);
+  void doCarry(FftBuf& in, WordBuf& wordBuf);
 
-  void mul(Buffer<Word>& ioA, Buffer<double>& inB, Buffer<double>& tmp1, bool mul3 = false);
+  void mul(WordBuf& ioA, FftBuf& inB, FftBuf& tmp1, bool mul3 = false);
 
-  void modMul(Buffer<Word>& ioA, Buffer<Word>& inB, bool mul3 = false);
-  void modMul(Buffer<Word>& ioA, Buffer<Word>& inB, enum LEAD_TYPE leadInB, bool mul3 = false);
+  void modMul(WordBuf& ioA, WordBuf& inB, bool mul3 = false);
+  void modMul(WordBuf& ioA, WordBuf& inB, enum LEAD_TYPE leadInB, bool mul3 = false);
 
   fs::path saveProof(const Args& args, ProofSet& proofSet);
   std::pair<RoeInfo, RoeInfo> readROE();
@@ -367,10 +370,10 @@ private:
   std::optional<PRPState> loadPRPAt(u64 k);     // the savefile of iteration k, checked as loadPRP does; none if it isn't there or fails
 
   // P-1 stage 1 Gerbicz check of a block of L-iteration sub-blocks (see pm1Stage1)
-  bool pm1Verify(Buffer<Word>& u0, Buffer<Word>& alt, Buffer<Word>& bpow, Buffer<Word>& sum1, u32& bpowL, u32 L, const vector<u32>& C);
+  bool pm1Verify(WordBuf& u0, WordBuf& alt, WordBuf& bpow, WordBuf& sum1, u32& bpowL, u32 L, const vector<u32>& C);
 
-  vector<Word> readChecked(Buffer<Word>& buf);
-  void startStageRead(Buffer<Word>& buf);
+  vector<Word> readChecked(WordBuf& buf);
+  void startStageRead(WordBuf& buf);
   vector<Word> finishStageRead();
   bool stageReadDone();
   void waitStageRead();
@@ -429,7 +432,7 @@ public:
 
   Saver<PRPState> *getSaver();
 
-  void writeIn(Buffer<Word>& buf, const vector<u32> &words);
+  void writeIn(WordBuf& buf, const vector<u32> &words);
 
   u64 dataResidue()  { return bufResidue(bufData); }
   u64 checkResidue() { return bufResidue(bufCheck); }
@@ -438,7 +441,7 @@ public:
 
   void logTimeKernels();
 
-  Words readAndCompress(Buffer<Word>& buf);
+  Words readAndCompress(WordBuf& buf);
   vector<u32> readCheck();
   vector<u32> readData();
 
@@ -451,11 +454,11 @@ public:
   Words expMul2(const Words& A, u64 h, const Words& B);
 
   // A:= A^h * B
-  void expMul(Buffer<Word>& A, u64 h, Buffer<Word>& B);
+  void expMul(WordBuf& A, u64 h, WordBuf& B);
 
   // return A^(2^n)
   Words expExp2(const Words& A, u32 n);
-  vector<Buffer<Word>> makeBufVector(u32 size);
+  vector<WordBuf> makeBufVector(u32 size);
 
   void clear(bool isPRP);
 

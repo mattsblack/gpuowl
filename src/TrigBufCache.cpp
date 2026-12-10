@@ -34,7 +34,6 @@ double2 root1Fancy(u32 N, u32 k) {
 
 static double trigNorm(double c, double s) { return c * c + s * s; }
 static double trigError(double c, double s) { return abs(trigNorm(c, s) - 1.0); }
-
 // Round trig long double to double as to satisfy c^2 + s^2 == 1 as best as possible
 static double2 roundTrig(long double lc, long double ls) {
   double const c1 = lc;

@@ -5,11 +5,14 @@
 #include "Buffer.h"
 #include "FFTConfig.h"
 
+#include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
 
-using TrigBuf = Buffer<double2>;
-using TrigPtr = shared_ptr<TrigBuf>;
+using TrigBuf   = ReadOnlyBuffer<double2>;
+using TrigPtr   = std::shared_ptr<TrigBuf>;
+using WeightBuf = ReadOnlyBuffer<double>;
 
 class StrongCache {
   vector<TrigPtr> ptrs;
@@ -24,7 +27,7 @@ public:
   }
 };
 
-class TrigBufCache {  
+class TrigBufCache {
   const Context* context;
   std::mutex mut;
 
@@ -37,7 +40,7 @@ class TrigBufCache {
   StrongCache middleCache{4};
 
 public:
-  TrigBufCache(const Context* context) :
+  explicit TrigBufCache(const Context* context) :
     context{context}
   {}
 
@@ -47,7 +50,6 @@ public:
   TrigPtr middleTrig(Args *args, FFTConfig fft, u32 SMALL_H, u32 MIDDLE, u32 W, u32 msplit);
   TrigPtr smallTrig(Args *args, FFTConfig fft, u32 width, u32 nW, u32 middle, u32 height, u32 nH, bool tail_single_wide);
 };
-
 
 double2 root1Fancy(u32 N, u32 k);               // For small angles, return "fancy" cos - 1 for increased precision
 double2 root1(u32 N, u32 k);

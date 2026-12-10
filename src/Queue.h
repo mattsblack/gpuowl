@@ -69,7 +69,70 @@ public:
     unsigned const kernels = clGraphKernelCount(graph);
     addLaunch(count, kernels ? kernels : count);
   }
+  [[nodiscard]] cl_context clContext() const noexcept {
+    return context->get();
+  }
 
+  void copyBuf(cl_mem src, cl_mem dst, CopyDesc desc) {
+    if (desc.bytes == 0) [[unlikely]] return;
+    copyBufOffset(get(), src, dst, desc);
+    if (!graphRecording) { ++queueCount; }
+  }
+
+  template <DeviceElement T>
+  void readViaStaging(cl_mem devBuf, PinnedHostBuffer<T>& staging,
+                      std::span<T> out, size_t devElemOffset = 0) {
+    if (out.empty()) [[unlikely]] return;
+    staging.ensureSize(clContext(), out.size());
+    copyBuf(devBuf, staging.get(), CopyDesc{
+        .srcOffsetBytes = devElemOffset * sizeof(T),
+        .dstOffsetBytes = 0,
+        .bytes          = out.size_bytes(),
+    });
+    syncForStaging();
+    auto view = staging.mapRead(get(), out.size());
+    std::memcpy(out.data(), view.data(), out.size_bytes());
+  }
+
+  template <DeviceElement T>
+  void writeViaStaging(cl_mem devBuf, PinnedHostBuffer<T>& staging,
+                       std::span<const T> src, size_t devElemOffset = 0) {
+    if (src.empty()) [[unlikely]] return;
+    staging.ensureSize(clContext(), src.size());
+    syncForStaging();
+    {
+      auto view = staging.mapWrite(get(), src.size());
+      std::memcpy(view.data(), src.data(), src.size_bytes());
+    }  // Explicitly unmapped before DMA begins
+    copyBuf(staging.get(), devBuf, CopyDesc{
+        .srcOffsetBytes = 0,
+        .dstOffsetBytes = devElemOffset * sizeof(T),
+        .bytes          = src.size_bytes(),
+    });
+  }
+
+  template <DeviceElement T>
+  [[nodiscard("Keep MappedView alive while reading staged data")]]
+  typename PinnedHostBuffer<T>::MappedView mapReadViaStaging(
+      cl_mem devBuf, PinnedHostBuffer<T>& staging, size_t count, size_t devElemOffset = 0) {
+    staging.ensureSize(clContext(), count);
+    copyBuf(devBuf, staging.get(), CopyDesc{
+        .srcOffsetBytes = devElemOffset * sizeof(T),
+        .dstOffsetBytes = 0,
+        .bytes          = count * sizeof(T),
+    });
+    syncForStaging();
+    return staging.mapRead(get(), count);
+  }
+
+  template <DeviceElement T>
+  [[nodiscard("Keep MappedView alive while writing staged data")]]
+  typename PinnedHostBuffer<T>::MappedView mapWriteStaging(
+      PinnedHostBuffer<T>& staging, size_t count) {
+    staging.ensureSize(clContext(), count);
+    syncForStaging();
+    return staging.mapWrite(get(), count);
+  }
 private:                            // This replaces the "call queue->finish every 400 squarings" code in Gpu.cpp.  Solves the busy wait on nVidia GPUs.
   int MAX_QUEUE_COUNT;              // Queue size before a marker will be enqueued, in GPU commands (mostly kernels).  See the constructor.
   static constexpr unsigned MAX_GRAPH_QUEUE_KERNELS = 1000;   // The same for CUDA graph launches, in the kernels they enqueue (see addLaunch)
@@ -83,6 +146,14 @@ private:                            // This replaces the "call queue->finish eve
   bool graphRecording{false};              // Graph recording in progress.  waitForMarkerEvent and enqueueMarker must be avoided.
   void queueMarkerEvent();          // Queue the marker event
   void waitForMarkerEvent();        // Wait for marker event to complete
+  void syncForStaging() {
+    assert(!graphRecording);
+    if (sleepWait) {
+      if (markerQueued) { waitForMarkerEvent(); }
+      queueMarkerEvent();
+      waitForMarkerEvent();
+    }
+  }
 };
 
 

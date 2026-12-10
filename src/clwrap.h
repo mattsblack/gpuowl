@@ -10,10 +10,21 @@
 #include "tinycl.h"
 #endif
 
+#include <cassert>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <type_traits>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <memory>
+#if __has_include(<source_location>)
+#include <source_location>
+#endif
 
 using cl_queue = cl_command_queue;
 
@@ -48,6 +59,87 @@ using KernelHolder = std::unique_ptr<cl_kernel>;
 using EventHolder = std::unique_ptr<cl_event>;
 using GraphHolder = std::unique_ptr<cl_graph>;
 using Program = std::unique_ptr<cl_program>;
+
+// Concept ensuring buffers only hold DMA-safe, trivially copyable value types.
+// Allow trivially copyable types and standard-layout std::pair of trivially copyable types
+// (gpuowl defines double2, float2, uint2, ulong2 as std::pair).
+template <typename T>
+struct IsDeviceElement : std::bool_constant<std::is_trivially_copyable_v<T>> {};
+
+template <typename A, typename B>
+struct IsDeviceElement<std::pair<A, B>> : std::bool_constant<std::is_trivially_copyable_v<A> && std::is_trivially_copyable_v<B> && sizeof(std::pair<A, B>) == sizeof(A) + sizeof(B)> {};
+template <typename T>
+concept DeviceElement = !std::is_const_v<T> && !std::is_volatile_v<T> && !std::is_reference_v<T> && IsDeviceElement<T>::value;
+
+#ifndef CL_MEM_HOST_WRITE_ONLY
+#define CL_MEM_HOST_WRITE_ONLY         (1u << 7)
+#define CL_MEM_HOST_READ_ONLY          (1u << 8)
+#define CL_MEM_HOST_NO_ACCESS          (1u << 9)
+#endif
+
+#ifndef CL_MAP_READ
+#define CL_MAP_READ                    (1u << 0)
+#define CL_MAP_WRITE                   (1u << 1)
+#endif
+
+#ifndef CL_MAP_WRITE_INVALIDATE_REGION
+#define CL_MAP_WRITE_INVALIDATE_REGION (1u << 2)
+#endif
+enum class BufMode : unsigned {
+  ReadWrite,          // Device R/W, Host R/W (legacy default, e.g. bufTrue)
+  DeviceOnly,         // Device R/W, CL_MEM_HOST_NO_ACCESS (bufData, bufAux, bufCheck, bufCarry, buf1..3)
+  DeviceHostRead,     // Device R/W (supports atomics), CL_MEM_HOST_READ_ONLY (bufSumOut, bufStageSum, bufROE, bufStatsCarry)
+  ReadOnlyDevice,     // Device R-only, CL_MEM_HOST_NO_ACCESS (bufTrig*, bufConstWeights, bufWeights)
+  ReadOnlyUpload,     // Device R-only, CL_MEM_HOST_WRITE_ONLY
+  WriteOnlyReadback,  // Device W-only, CL_MEM_HOST_READ_ONLY
+  PinnedStaging,      // Page-locked host RAM (CL_MEM_ALLOC_HOST_PTR)
+};
+
+constexpr bool isHostReadable(BufMode mode) noexcept {
+  using enum BufMode;
+  return mode == ReadWrite || mode == DeviceHostRead || mode == WriteOnlyReadback || mode == PinnedStaging;
+}
+
+constexpr bool isHostWritable(BufMode mode) noexcept {
+  using enum BufMode;
+  return mode == ReadWrite || mode == ReadOnlyUpload || mode == PinnedStaging;
+}
+
+constexpr bool isHostNoAccess(BufMode mode) noexcept {
+  using enum BufMode;
+  return mode == DeviceOnly || mode == ReadOnlyDevice;
+}
+
+constexpr unsigned bufModeToClFlags(BufMode mode, bool hasInitHostPtr = false) noexcept {
+  using enum BufMode;
+  unsigned flags = 0;
+  switch (mode) {
+    case ReadWrite:         flags = CL_MEM_READ_WRITE; break;
+    case DeviceOnly:        flags = CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS; break;
+    case DeviceHostRead:    flags = CL_MEM_READ_WRITE | CL_MEM_HOST_READ_ONLY; break;
+    case ReadOnlyDevice:    flags = CL_MEM_READ_ONLY  | CL_MEM_HOST_NO_ACCESS; break;
+    case ReadOnlyUpload:    flags = CL_MEM_READ_ONLY  | CL_MEM_HOST_WRITE_ONLY; break;
+    case WriteOnlyReadback: flags = CL_MEM_WRITE_ONLY | CL_MEM_HOST_READ_ONLY; break;
+    case PinnedStaging:     flags = CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR; break;
+  }
+  if (hasInitHostPtr) {
+    flags |= CL_MEM_COPY_HOST_PTR;
+  }
+  return flags;
+}
+
+// Compile-time checked flag generator for template call sites.
+template <BufMode Mode, bool HasInitData = false>
+consteval cl_mem_flags clFlagsFor() noexcept {
+  return bufModeToClFlags(Mode, HasInitData);
+}
+
+// Designated-initializer descriptor to avoid swapped offset/size arguments.
+struct CopyDesc {
+  size_t srcOffsetBytes = 0;
+  size_t dstOffsetBytes = 0;
+  size_t bytes          = 0;
+};
 
 class Context;
 
@@ -116,12 +208,25 @@ void setArg<int>(cl_kernel k, int pos, const int &value, const string& name);
 */
 
 cl_mem makeBuf_(cl_context context, unsigned kind, size_t size, const void *ptr = nullptr);
+// Backend primitives implemented in clwrap.cpp, clwrap_cuda.cpp, and clwrap_metal.mm.
+template <BufMode Mode = BufMode::ReadWrite>
+[[nodiscard]] inline cl_mem makeBuf(cl_context context, size_t size, const void* initPtr = nullptr) {
+  if (initPtr != nullptr) {
+    return makeBuf_(context, clFlagsFor<Mode, true>(), size, initPtr);
+  }
+  return makeBuf_(context, clFlagsFor<Mode, false>(), size, nullptr);
+}
+[[nodiscard]] inline cl_mem makeBuf(cl_context context, size_t size, BufMode mode, const void* initPtr = nullptr) {
+  return makeBuf_(context, bufModeToClFlags(mode, initPtr != nullptr), size, initPtr);
+}
 // Map, for reading and writing, a CL_MEM_ALLOC_HOST_PTR buffer's host memory, waiting for the map to complete; and unmap it
 void* mapBuf(cl_queue q, cl_mem buf, size_t size);
-void unmapBuf(cl_queue q, cl_mem buf, void* ptr);
+// New overload supporting explicit map flags (e.g. CL_MAP_WRITE_INVALIDATE_REGION) and byte offset:
+[[nodiscard]] void* mapBuf(cl_command_queue q, cl_mem buf, size_t bytes, cl_map_flags mapFlags, size_t offsetBytes = 0, bool blocking = true);
+void unmapBuf(cl_command_queue q, cl_mem buf, void* ptr);
 cl_queue makeQueue(cl_device_id d, cl_context c, bool enableProfile);
 
-void flush( cl_queue q);
+void flush(cl_queue q);
 void finish(cl_queue q);
 
 EventHolder run(cl_queue queue, cl_kernel kernel, size_t groupSizeX, size_t workSizeX, size_t workSizeY,
@@ -134,6 +239,189 @@ EventHolder write(cl_queue queue, vector<cl_event>&& waits,
                   bool blocking, cl_mem buf, size_t size, const void *data, bool genEvent);
 
 EventHolder copyBuf(cl_queue queue, vector<cl_event>&& waits, const cl_mem src, cl_mem dst, size_t size, bool genEvent);
+void copyBufOffset(cl_command_queue queue, cl_mem src, cl_mem dst, CopyDesc desc);
+
+// RAII page-locked host staging buffer backed by CL_MEM_ALLOC_HOST_PTR.
+// Intentionally excluded from GPU VRAM AllocTrac since memory lives in pinned host RAM.
+template <DeviceElement T>
+class PinnedHostBuffer {
+  static constexpr size_t kPinnedAlign = std::max<size_t>(alignof(T), 16);
+
+  cl_mem mem_   = nullptr;
+  size_t count_ = 0;
+
+ public:
+  class MappedView {
+    cl_command_queue queue_ = nullptr;
+    cl_mem           mem_   = nullptr;
+    T*               ptr_   = nullptr;
+    size_t           count_ = 0;
+
+   public:
+    MappedView(cl_command_queue queue, cl_mem mem, T* ptr, size_t count) noexcept
+        : queue_(queue), mem_(mem), ptr_(ptr), count_(count) {
+      assert(ptr_ == nullptr || (reinterpret_cast<std::uintptr_t>(ptr_) % kPinnedAlign == 0));
+    }
+
+    MappedView(const MappedView&)            = delete;
+    MappedView& operator=(const MappedView&) = delete;
+
+    MappedView(MappedView&& other) noexcept
+        : queue_(std::exchange(other.queue_, nullptr)),
+          mem_(std::exchange(other.mem_, nullptr)),
+          ptr_(std::exchange(other.ptr_, nullptr)),
+          count_(std::exchange(other.count_, 0)) {}
+
+    MappedView& operator=(MappedView&& other) noexcept {
+      if (this != &other) {
+        unmap();
+        queue_ = std::exchange(other.queue_, nullptr);
+        mem_   = std::exchange(other.mem_, nullptr);
+        ptr_   = std::exchange(other.ptr_, nullptr);
+        count_ = std::exchange(other.count_, 0);
+      }
+      return *this;
+    }
+
+    ~MappedView() { 
+      try {
+        unmap();
+      } catch (...) {
+        // Ignore errors from unmap
+      }
+    }
+
+    void unmap() {
+      if (ptr_ && mem_ && queue_) {
+        unmapBuf(queue_, mem_, std::exchange(ptr_, nullptr));
+      }
+    }
+
+    // Offset-0 page-locked allocations are at least 64-byte aligned, enabling SIMD vectorization.
+    [[nodiscard]] T* data() noexcept {
+      return ptr_ ? std::assume_aligned<kPinnedAlign>(ptr_) : nullptr;
+    }
+    [[nodiscard]] const T* data() const noexcept {
+      return ptr_ ? std::assume_aligned<kPinnedAlign>(ptr_) : nullptr;
+    }
+
+    [[nodiscard]] std::span<T> span() noexcept { return {data(), count_}; }
+    [[nodiscard]] std::span<const T> span() const noexcept { return {data(), count_}; }
+    [[nodiscard]] std::span<const std::byte> asBytes() const noexcept {
+      return std::as_bytes(span());
+    }
+    [[nodiscard]] std::span<std::byte> asWritableBytes() noexcept {
+      return std::as_writable_bytes(span());
+    }
+
+    [[nodiscard]] size_t size() const noexcept { return count_; }
+    [[nodiscard]] size_t byteSize() const noexcept { return count_ * sizeof(T); }
+    [[nodiscard]] T& operator[](size_t i) noexcept { return data()[i]; }
+    [[nodiscard]] const T& operator[](size_t i) const noexcept { return data()[i]; }
+  };
+
+  PinnedHostBuffer() = default;
+
+  PinnedHostBuffer(cl_context context, size_t count) : count_(count) {
+    if (count_ > 0) {
+      mem_ = makeBuf<BufMode::PinnedStaging>(context, count_ * sizeof(T));
+    }
+  }
+
+  ~PinnedHostBuffer() { reset(); }
+
+  PinnedHostBuffer(const PinnedHostBuffer&)            = delete;
+  PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
+
+  PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
+      : mem_(std::exchange(other.mem_, nullptr)),
+        count_(std::exchange(other.count_, 0)) {}
+
+  PinnedHostBuffer& operator=(PinnedHostBuffer&& other) noexcept {
+    if (this != &other) {
+      reset();
+      mem_   = std::exchange(other.mem_, nullptr);
+      count_ = std::exchange(other.count_, 0);
+    }
+    return *this;
+  }
+
+  void reset() noexcept {
+    if (mem_) {
+      clReleaseMemObject(std::exchange(mem_, nullptr));
+    }
+    count_ = 0;
+  }
+
+  // Reallocates only when growing; marked [[unlikely]] because steady-state runs reuse capacity.
+  void ensureSize(cl_context context, size_t neededCount) {
+    if (neededCount > count_) [[unlikely]] {
+      reset();
+      count_ = neededCount;
+      mem_   = makeBuf<BufMode::PinnedStaging>(context, count_ * sizeof(T));
+    }
+  }
+
+  [[nodiscard]] cl_mem get() const noexcept { return mem_; }
+  [[nodiscard]] size_t size() const noexcept { return count_; }
+  [[nodiscard]] size_t byteSize() const noexcept { return count_ * sizeof(T); }
+  [[nodiscard]] explicit operator bool() const noexcept { return mem_ != nullptr; }
+
+  [[nodiscard("Keep MappedView alive while accessing pinned memory")]]
+  MappedView mapRead(cl_command_queue queue, size_t count = 0) const {
+    const size_t n = (count == 0) ? count_ : count;
+    assert(n <= count_);
+    void* p = mapBuf(queue, mem_, n * sizeof(T), CL_MAP_READ, 0, true);
+    return MappedView{queue, mem_, static_cast<T*>(p), n};
+  }
+
+  [[nodiscard("Keep MappedView alive while accessing pinned memory")]]
+  MappedView mapWrite(cl_command_queue queue, size_t count = 0) const {
+    const size_t n = (count == 0) ? count_ : count;
+    assert(n <= count_);
+    void* p = mapBuf(queue, mem_, n * sizeof(T), CL_MAP_WRITE_INVALIDATE_REGION, 0, true);
+    return MappedView{queue, mem_, static_cast<T*>(p), n};
+  }
+
+  // Device -> Pinned -> span<T> (works on CL_MEM_HOST_NO_ACCESS device buffers).
+  void readFromDevice(cl_command_queue queue, cl_mem devBuf, std::span<T> out,
+                      size_t devElemOffset = 0) const {
+    if (out.empty()) [[unlikely]] return;
+    assert(out.size() <= count_);
+    const size_t bytes = out.size_bytes();
+    copyBufOffset(queue, devBuf, mem_, CopyDesc{
+        .srcOffsetBytes = devElemOffset * sizeof(T),
+        .dstOffsetBytes = 0,
+        .bytes          = bytes,
+    });
+    auto view = mapRead(queue, out.size());
+    std::memcpy(out.data(), view.data(), bytes);
+  }
+
+  // Convenience overload resizing std::vector<T>
+  void readFromDevice(cl_command_queue queue, cl_mem devBuf, std::vector<T>& out,
+                      size_t elemCount, size_t devElemOffset = 0) const {
+    out.resize(elemCount);
+    readFromDevice(queue, devBuf, std::span<T>{out}, devElemOffset);
+  }
+
+  // span<const T> -> Pinned -> Device (works on CL_MEM_HOST_NO_ACCESS device buffers).
+  void writeToDevice(cl_command_queue queue, cl_mem devBuf, std::span<const T> src,
+                     size_t devElemOffset = 0) const {
+    if (src.empty()) [[unlikely]] return;
+    assert(src.size() <= count_);
+    const size_t bytes = src.size_bytes();
+    {
+      auto view = mapWrite(queue, src.size());
+      std::memcpy(view.data(), src.data(), bytes);
+    }  // Explicitly unmapped before DMA begins.
+    copyBufOffset(queue, mem_, devBuf, CopyDesc{
+        .srcOffsetBytes = 0,
+        .dstOffsetBytes = devElemOffset * sizeof(T),
+        .bytes          = bytes,
+    });
+  }
+};
 
 EventHolder fillBuf(cl_queue q, vector<cl_event>&& waits, cl_mem buf, const void *pat, size_t patSize, size_t size, bool genEvent);
 

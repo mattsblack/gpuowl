@@ -141,6 +141,7 @@ using cl_queue_properties = u64;
 
 #define CL_MAP_READ                       (1 << 0)
 #define CL_MAP_WRITE                      (1 << 1)
+#define CL_MAP_WRITE_INVALIDATE_REGION    (1 << 2)
 
 #define CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE (1 << 0)
 #define CL_QUEUE_PROFILING_ENABLE              (1 << 1)

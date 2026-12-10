@@ -828,7 +828,11 @@ cl_mem clCreateBuffer(cl_context  /*ctx*/, cl_mem_flags flags, size_t size, void
   }
   // Handle CL_MEM_COPY_HOST_PTR
   if ((flags & CL_MEM_COPY_HOST_PTR) && hostPtr) {
-    cuMemcpyHtoD(buf->ptr, hostPtr, size);
+    if (buf->host) {
+      memcpy(buf->host, hostPtr, size);
+    } else {
+      cuMemcpyHtoD(buf->ptr, hostPtr, size);
+    }
   }
   {
     std::lock_guard<std::mutex> lock(g_allocatedBuffersMutex);
@@ -1047,9 +1051,30 @@ int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
 }
 
 int clEnqueueCopyBuffer(cl_command_queue q, cl_mem src, cl_mem dst,
-                         size_t srcOffset, size_t dstOffset, size_t size,
-                         unsigned  /*nWaits*/, const cl_event*  /*waits*/, cl_event* event) {
-  CUresult const r = cuMemcpyDtoDAsync(dst->ptr + dstOffset, src->ptr + srcOffset, size, q->stream);
+  size_t srcOffset, size_t dstOffset, size_t size,
+  unsigned  /*nWaits*/, const cl_event*  /*waits*/, cl_event* event) {
+  ensureContextCurrent();
+  CUresult r = CUDA_SUCCESS;
+  if (size > 0) {
+    if (src->host && !dst->host) {
+      r = cuMemcpyHtoDAsync(dst->ptr + dstOffset,
+      static_cast<const char*>(src->host) + srcOffset,
+      size, q->stream);
+    } else if (!src->host && dst->host) {
+      r = cuMemcpyDtoHAsync(static_cast<char*>(dst->host) + dstOffset,
+      src->ptr + srcOffset,
+      size, q->stream);
+    } else if (!src->host && !dst->host) {
+      r = cuMemcpyDtoDAsync(dst->ptr + dstOffset,
+      src->ptr + srcOffset,
+      size, q->stream);
+    } else [[unlikely]] {
+      r = cuStreamSynchronize(q->stream);
+      if (r == CUDA_SUCCESS) {
+        memcpy(static_cast<char*>(dst->host) + dstOffset, static_cast<const char*>(src->host) + srcOffset, size);
+      }
+    }
+  }
   if (event) *event = nullptr;
   return clResult("clEnqueueCopyBuffer", r);
 }
