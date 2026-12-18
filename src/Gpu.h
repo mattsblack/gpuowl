@@ -22,13 +22,16 @@
 #include <filesystem>
 #include <cmath>
 #include <atomic>
+#include <functional>
 
 struct PRPResult;
 class Task;
 
 class Signal;
 class ProofSet;
+class ProofStreamLoader;
 class Gcd;
+namespace proof { struct U128; }
 
 using TrigBuf = Buffer<double2>;
 using TrigPtr = shared_ptr<TrigBuf>;
@@ -382,6 +385,18 @@ private:
   static bool equals9(const Words& words);
   void selftestTrig();
 
+  // A chain of operations on one value, kept in the transform between them (carryFused, as the PRP squarings and exponentiate are);
+  // the value enters from words and leaves to words at the end.  SQ: x := x^2, SQ3: x := 3 x^2 (the mul3 carry), MUL: x := x * low
+  // (low in Low form, see fftForward), SNAP: low := x in Low form (x unchanged).  A chain that ends with a SNAP leaves the value only
+  // in the snapshots:  its words are then not updated.
+  struct ChainOp {
+    enum Kind : u8 {SQ, SQ3, MUL, SNAP} kind;
+    Buffer<double>* low = nullptr;
+  };
+  void runChain(Buffer<Word>& acc, const vector<ChainOp>& ops);
+
+  Words expExp2Impl(const Words& A, Buffer<Word>* devA, u32 n);
+
 public:
   // fftUses are the -use settings from the FFT's tune.txt line: they apply to this Gpu only, over config.txt but not over the command line.
   // extraConf (used by -tune for the settings it is timing) takes priority over everything.
@@ -459,6 +474,45 @@ public:
   // return A^(2^n)
   Words expExp2(const Words& A, u32 n);
   vector<Buffer<Word>> makeBufVector(u32 size);
+
+  // ---- Device-resident proof verification ----
+  // Values live in word buffers ("time" form, sized as bufData) or in "Low" form:  fully forward transformed (fftP, fftMidIn, fftHin),
+  // the second operand of tailMulLow (as in P-1 stage 2).  A product with a Low operand costs about one squaring; the operand's
+  // transform is done once however many times it is used.
+  [[nodiscard]] size_t lowBufBytes() const;
+  [[nodiscard]] size_t wordBufBytes() const;
+  Buffer<double> makeLowBuf(const char* name);
+  Buffer<Word> makeWordBuf(const char* name);
+
+  void fftForward(Buffer<double>& dstFft, Buffer<Word>& srcTime);            // dstFft := srcTime in Low form
+  void fftInverseTo(Buffer<Word>& dstTime, Buffer<double>& srcFft);          // dstTime := srcFft (as 1 * srcFft)
+  void mulPreTransformed(Buffer<Word>& accTime, Buffer<double>& rhsFft);     // accTime := accTime * rhsFft
+  void mulPreTransformedTo(Buffer<Word>& dstTime, Buffer<Word>& lhsTime, Buffer<double>& rhsFft);
+  void modSq(Buffer<Word>& bufTime);                                         // bufTime := bufTime^2
+  void modSqTo(Buffer<Word>& dstTime, Buffer<Word>& srcTime);
+  void modSqMul3(Buffer<Word>& bufTime);                                     // bufTime := 3 * bufTime^2
+
+  // out := 3^h * M:  3^h by squarings whose carry multiplies by 3 at a set bit (no multiplications), then one by lowM
+  void expBase3MulDevice(Buffer<Word>& out, u64 h, Buffer<double>& lowM);
+
+  // io := io^h * M, by a sliding window of up to 4 bits (the size of the least cost for h that fits in table) over a table of the odd
+  // powers in Low form.  table:  at least 2 Low buffers (the odd powers, and io^2 for the table's build); scratch:  a word buffer.
+  void expSlidingWindow4Device(Buffer<Word>& io, u64 h, Buffer<double>& lowM, vector<Buffer<double>>& table, Buffer<Word>& scratch);
+
+  // out := prod base_i^exps[i], the bases in groups (groupSizes, in order) whose subset products are tabled in Low form, all the
+  // exponents' squarings shared (Straus / Shamir).  loadBase(i, buf) writes base i to the word buffer buf.  lowPool:  the tables,
+  // sum(2^g - 1) Low buffers;  wordPool:  per group, its bases and the subset products with a successor, max(g + 2^(g-1) - g) buffers.
+  void multiExpShamirGroupedDevice(Buffer<Word>& out, const vector<proof::U128>& exps, const vector<u32>& groupSizes,
+                                   const std::function<void(u32, Buffer<Word>&)>& loadBase,
+                                   vector<Buffer<double>>& lowPool, vector<Buffer<Word>>& wordPool);
+
+  // A^(2^n) from the device buffer A (expExp2's checked squarings), the result also left in bufData
+  Words expExp2BatchedDevice(Buffer<Word>& A, u32 n);
+
+  // Verify the proof of src (expected:  the h_i the proof's generation made, checked when given):  A and B folded on the device, B as
+  // one multi-exponentiation, then A's final squarings and the comparison, also on the device.  Falls back to Proof::verifyLegacy when
+  // the device has no room for the tables, or with -use PROOF_FAST=0.
+  bool verifyProofDevice(ProofStreamLoader& src, const vector<u64>& expected = {});
 
   void clear(bool isPRP);
 

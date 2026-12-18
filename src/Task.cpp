@@ -20,6 +20,7 @@
 #include "Signal.h"
 #include "timeutil.h"
 
+#include <array>
 #include <cmath>
 #include <cassert>
 #include <cstdio>
@@ -542,7 +543,7 @@ void Task::writeResultCERT(FFTConfig fft, const Args &args, u32 instance, array 
 }
 
 void Task::execute(GpuCommon shared, u32 instance) {
-  if (kind == VERIFY) { exponent = proof::getInfo(verifyPath).exp; }
+  if (kind == VERIFY) { exponent = proof::readHeader(verifyPath).E; }     // the header only:  getInfo would MD5 the whole file
 
   assert(exponent);
 
@@ -647,15 +648,54 @@ void Task::execute(GpuCommon shared, u32 instance) {
   }
 }
 
+// ---- CertGpuCache ----
+
+CertGpuCache::~CertGpuCache() { release(); }
+
+Gpu* CertGpuCache::get(u64 wantE, GpuCommon shared, FFTConfig fft, const vector<KeyVal>& fftUses) {
+  string const wantSpec = fft.spec();
+  if (gpu && E == wantE && spec == wantSpec && uses == fftUses) {
+    log("Reusing the Gpu of the previous CERT (%s)\n", spec.c_str());
+    return gpu.get();
+  }
+  release();      // before the new one, so that the two are never on the device together
+  gpu = Gpu::make(wantE, shared, fft, {}, true, fftUses);
+  E = wantE;
+  spec = wantSpec;
+  uses = fftUses;
+  return gpu.get();
+}
+
+void CertGpuCache::release() {
+  gpu.reset();
+  E = 0;
+  spec.clear();
+  uses.clear();
+}
+
+CertGpuCache& CertGpuCache::forInstance(u32 instance) {
+  static std::array<CertGpuCache, 4> caches;      // -workers is at most 4
+  assert(instance < caches.size());
+  return caches.at(instance);
+}
+
 void Task::executeWith(GpuCommon shared, u32 instance, FFTConfig fft, const vector<KeyVal>& fftUses, u64 backAfterK, u32 nErrorsBefore) {
-  auto gpu = Gpu::make(exponent, shared, fft, {}, true, fftUses);
+  CertGpuCache& certCache = CertGpuCache::forInstance(instance);
+  if (kind != CERT) { certCache.release(); }
+
+  // -verify:  the proof is read and hashed while the Gpu is made (its kernels compile) and folds the first rounds
+  std::optional<ProofStreamLoader> loader;
+  if (kind == VERIFY) { loader.emplace(verifyPath); }
+
+  unique_ptr<Gpu> ownGpu;
+  if (kind != CERT) { ownGpu = Gpu::make(exponent, shared, fft, {}, true, fftUses); }
+  Gpu* const gpu = kind == CERT ? certCache.get(exponent, shared, fft, fftUses) : ownGpu.get();
   gpu->backAfterK = backAfterK;
   gpu->nErrorsBefore = nErrorsBefore;
 
   if (kind == VERIFY) {
-    Proof const proof{Proof::load(verifyPath)};
-    assert(proof.E == exponent);
-    bool const ok = proof.verify(gpu.get());
+    assert(loader->E == exponent);
+    bool const ok = gpu->verifyProofDevice(*loader);
     log("proof '%s' %s\n", verifyPath.c_str(), ok ? "verified" : "failed");
     // -verify is a one-shot job (VERIFY tasks come only from the command line), so a proof that does not
     // check out is a failed run and has to be visible as one: without this the process exits 0 and a
@@ -716,9 +756,15 @@ void Task::executeWith(GpuCommon shared, u32 instance, FFTConfig fft, const vect
       gpu->clear(kind == PRP);
     }
   } else if (kind == PM1) {
-    executePM1(shared, instance, fft, std::move(gpu));
+    executePM1(shared, instance, fft, std::move(ownGpu));
   } else if (kind == CERT) {
-    CERTResult const r = gpu->isCERT(*this);
+    CERTResult r;
+    try {
+      r = gpu->isCERT(*this);
+    } catch (...) {
+      certCache.release();      // a Gpu that failed is not kept
+      throw;
+    }
     writeResultCERT(fft, *shared.args, instance, r.hash, squarings);
     if (r.checked && r.nErrors) { log("CERT had %u Gerbicz check failures, all redone\n", r.nErrors); }
     Worktodo::deleteTask(*this, instance);

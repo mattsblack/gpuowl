@@ -16,6 +16,30 @@ class Result;
 class Context;
 class TrigBufCache;
 
+// The Gpu of a worker's last CERT, kept for its next task.  Every kernel is compiled for one exponent (EXP is a define of each, and
+// fixes their word sizes and weights), so a Gpu serves only the same exponent, FFT and settings again:  another exponent needs a new
+// Gpu and its compiles (-cache keeps the compiled kernels across runs).  A task that does not use the kept Gpu releases it first, so
+// that the device never holds two.
+class CertGpuCache {
+  std::unique_ptr<Gpu> gpu;
+  u64 E{};
+  string spec{};
+  vector<KeyVal> uses{};
+
+public:
+  CertGpuCache() = default;
+  ~CertGpuCache();
+  CertGpuCache(const CertGpuCache&) = delete;
+  CertGpuCache& operator=(const CertGpuCache&) = delete;
+
+  // The kept Gpu when it is for (E, fft, fftUses), else a new one (kept in its place)
+  Gpu* get(u64 E, GpuCommon shared, FFTConfig fft, const vector<KeyVal>& fftUses);
+  void release();
+
+  // The cache of a worker (instance 0 .. 3).  Each worker releases its own before it ends (gpuWorker)
+  static CertGpuCache& forInstance(u32 instance);
+};
+
 class Task {
 public:
   enum Kind {PRP, VERIFY, LL, CERT, PM1};

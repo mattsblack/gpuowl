@@ -561,6 +561,11 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
   -use CERT_GEC=0  : CERT: turn off the Gerbicz check of the squarings (on by
                      default; the log gives its overhead, under 1%% from 400K
                      squarings).
+  -use PROOF_FAST=0: proof verification (-verify, and a generated proof's):
+                     the per-round verification of earlier versions, in place
+                     of B's multi-exponentiation and A's windowed rounds on
+                     the device (used anyway when the device has no room for
+                     their tables).
   -use LL_JACOBI=0 : LL: turn off the Jacobi check, on by default.  The symbol
                      (s - 2 | 2^p-1) must be -1.  It catches about half of all
                      errors (each error is caught at the first check after it,

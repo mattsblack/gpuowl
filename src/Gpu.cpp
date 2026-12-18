@@ -18,6 +18,7 @@
 #include "Sha3Hash.h"
 #include "Pm1.h"
 #include "Gcd.h"
+#include "Stage2.h"
 
 #include <algorithm>
 #include <limits>
@@ -540,7 +541,8 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "SLEEP_WAIT",
                               "PM1_JACOBI",
                               "CERT_GEC",
-                              "LL_JACOBI"
+                              "LL_JACOBI",
+                              "PROOF_FAST"
                             });
     if (k == "TRY_LDS_CARVEOUT") {
       // Not a -use key: the CUDA build reads it from the environment (clwrap_cuda.cpp)
@@ -770,7 +772,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // Keys that only the host reads (and deprecated keys that nothing reads) are not defines either, so that changing them does not
   // recompile the kernels.  PTX_VERSION stays: the CUDA build reads it back from the build options (see clwrap_cuda.cpp).
   initializer_list<string> const hostOnlyKeys = {"GRAPHS", "GRAPH_BATCH", "L1CUDA", "L2PERSIST", "L2PERSISTPCT", "SLEEP_WAIT",
-                                                 "SMEM_SPILL", "PM1_JACOBI", "CERT_GEC", "LL_JACOBI", "TUNE_EXP", "BIGLIT",
+                                                 "SMEM_SPILL", "PM1_JACOBI", "CERT_GEC", "LL_JACOBI", "PROOF_FAST", "TUNE_EXP", "BIGLIT",
                                                  "NONTEMPORAL", "PRPPM1", "PRPPM1_B1", "PRPPM1_B2"};
   std::erase_if(config, [&](const auto& kv) {
     return Args::isRegisterKey(kv.first) || Args::isRadixKey(kv.first) || isInList(kv.first, hostOnlyKeys);
@@ -3083,7 +3085,7 @@ fs::path Gpu::saveProof(const Args& args, ProofSet& proofSet) {
       if (!verify) {
         log("Proof '%s' verification skipped (last resort)\n", tmpFile.string().c_str());
       } else if (proofSet.power >= args.proofVerify) {
-        ok = Proof::load(tmpFile).verify(this, hashes);
+        ok = Proof::verifyFile(this, tmpFile, hashes);
         log("Proof '%s' verification %s\n", tmpFile.string().c_str(), ok ? "OK" : "FAILED");
       } else {
         log("Proof '%s' verification skipped (proof power %u below -autoverify %u)\n",
@@ -4540,7 +4542,17 @@ CERTResult Gpu::isCERT(const Task& task) {
 // squarings, and a block that fails goes back to the last verified residue.  Every verified block end is saved (ProofVerifyState,
 // in proofv-<E>/) so that a stopped or killed verification resumes there.  A savefile is used only for the same n and the same
 // start A, which stands for the proof being verified;  the savefiles are removed once the n squarings are done.
-Words Gpu::expExp2(const Words& A, u32 n) {
+Words Gpu::expExp2(const Words& A, u32 n) { return expExp2Impl(A, nullptr, n); }
+
+// A^(2^n) with A on the device:  A is read once, for the savefiles' name of the start (its hash)
+Words Gpu::expExp2BatchedDevice(Buffer<Word>& A, u32 n) {
+  Words a = readAndCompress(A);
+  if (a.empty()) { a = makeWords(E, 0); }     // readChecked marks an all-zero buffer by an empty vector
+  return expExp2Impl(a, &A, n);
+}
+
+// devA, when given, holds A:  the start is copied from it on the device rather than written from the host
+Words Gpu::expExp2Impl(const Words& A, Buffer<Word>* devA, u32 n) {
   constexpr u32 CHECKS_PER_RUN = 10;       // as a CERT:  rollback exposure about 10% of the run, and that often a savefile
   constexpr u32 MAX_L = 3000;
   constexpr u32 logStep = 10000;
@@ -4577,7 +4589,7 @@ Words Gpu::expExp2(const Words& A, u32 n) {
     }
 
     if (state.data.empty()) {
-      writeIn(bufData, A);
+      if (devA) { bufData << *devA; } else { writeIn(bufData, A); }
       k = 0;
       break;
     }
@@ -5048,4 +5060,351 @@ void Gpu::clear(bool isPRP) {
 Saver<PRPState> *Gpu::getSaver() {
   if (!saver) { saver = make_unique<Saver<PRPState>>(E, args.blockSize, args.nSavefiles); }
   return saver.get();
+}
+
+// ---- Device-resident proof verification ----
+
+size_t Gpu::lowBufBytes() const {
+  return size_t(TOTAL_DATA_SIZE(fft, WIDTH, fft.shape.middle, SMALL_H, in_place64, in_place32, pad_size)) * sizeof(double);
+}
+
+size_t Gpu::wordBufBytes() const { return size_t(N) * fft.WordSize; }
+
+Buffer<double> Gpu::makeLowBuf(const char* name) { return Buffer<double>{profile.make(name), &queue, lowBufBytes() / sizeof(double)}; }
+
+// Sized as bufData (makeBufVector's buffers are larger when the words are 32-bit), so that they can be copied to and from it
+Buffer<Word> Gpu::makeWordBuf(const char* name) { return Buffer<Word>{profile.make(name), &queue, wordBufBytes() / sizeof(Word)}; }
+
+void Gpu::runChain(Buffer<Word>& acc, const vector<ChainOp>& ops) {
+  // Where the value is:  in acc's words, in buf1 after a carryFused (or fftP), in buf1 after fftMidIn, or in buf1 after fftMidOut with
+  // its carry to do (with the mul3 carry or not)
+  enum {WORDS, WIDTH, MIDIN, PENDING} state = WORDS;
+  bool pendingMul3 = false;
+
+  auto carry = [&](bool toWords) {
+    assert(state == PENDING);
+    if (toWords || useLongCarry) {
+      fftW(buf3, buf1);
+      if (pendingMul3) { carryM(acc, buf3); } else { carryA(acc, buf3); }
+      carryB(acc);
+      state = WORDS;
+      if (!toWords) {      // the long carry goes through the words
+        fftP(buf1, acc);
+        state = WIDTH;
+      }
+    } else {
+      if (pendingMul3) { carryFusedMul(buf1); } else { carryFused(buf1); }
+      state = WIDTH;
+    }
+  };
+
+  for (const ChainOp& op : ops) {
+    if (state == PENDING) { carry(false); }
+    if (state == WORDS) { fftP(buf1, acc); }
+    if (state != MIDIN) { fftMidIn(buf1); }
+    state = MIDIN;
+
+    switch (op.kind) {
+      case ChainOp::SNAP:
+        assert(op.low);
+        fftHin(*op.low, buf1);
+        // As in exponentiate:  with L2_STRIPING a tail kernel must not be replayed together with the fftHin that reads its input
+        if (l2_striping) { replay(); }
+        break;
+
+      case ChainOp::SQ:
+      case ChainOp::SQ3:
+        tailSquare(buf1);
+        fftMidOut(buf1);
+        state = PENDING;
+        pendingMul3 = op.kind == ChainOp::SQ3;
+        break;
+
+      case ChainOp::MUL:
+        assert(op.low);
+        tailMulLow(buf1, *op.low);
+        fftMidOut(buf1);
+        state = PENDING;
+        pendingMul3 = false;
+        break;
+    }
+  }
+
+  if (state == PENDING) {
+    carry(true);
+  } else {
+    replay();     // the recorded kernels of the last SNAP
+  }
+}
+
+void Gpu::fftForward(Buffer<double>& dstFft, Buffer<Word>& srcTime) {
+  fftP(buf1, srcTime);
+  fftMidIn(buf1);
+  fftHin(dstFft, buf1);
+  replay();
+}
+
+void Gpu::fftInverseTo(Buffer<Word>& dstTime, Buffer<double>& srcFft) {
+  // There is no inverse of fftHin alone:  the tail kernels end with the inverse height FFT of a product
+  writeIn(dstTime, makeWords(E, 1));
+  mulPreTransformed(dstTime, srcFft);
+}
+
+void Gpu::mulPreTransformed(Buffer<Word>& accTime, Buffer<double>& rhsFft) { runChain(accTime, {{ChainOp::MUL, &rhsFft}}); }
+
+void Gpu::mulPreTransformedTo(Buffer<Word>& dstTime, Buffer<Word>& lhsTime, Buffer<double>& rhsFft) {
+  if (&dstTime != &lhsTime) { dstTime << lhsTime; }
+  mulPreTransformed(dstTime, rhsFft);
+}
+
+void Gpu::modSq(Buffer<Word>& bufTime) { square(bufTime, bufTime, LEAD_NONE, LEAD_NONE, false, false); }
+
+void Gpu::modSqTo(Buffer<Word>& dstTime, Buffer<Word>& srcTime) { square(dstTime, srcTime, LEAD_NONE, LEAD_NONE, false, false); }
+
+void Gpu::modSqMul3(Buffer<Word>& bufTime) { square(bufTime, bufTime, LEAD_NONE, LEAD_NONE, true, false); }
+
+void Gpu::expBase3MulDevice(Buffer<Word>& out, u64 h, Buffer<double>& lowM) {
+  writeIn(out, makeWords(E, h ? 3 : 1));
+  vector<ChainOp> ops;
+  if (h) {
+    for (int p = 62 - std::countl_zero(h); p >= 0; --p) { ops.push_back({(h >> p) & 1 ? ChainOp::SQ3 : ChainOp::SQ}); }
+  }
+  ops.push_back({ChainOp::MUL, &lowM});
+  runChain(out, ops);
+}
+
+namespace {
+
+// The sliding windows of h below its top bit, left to right, of at most w bits each:  {shift, odd value} with the squarings between
+// them implied by the shifts
+struct Window { int low; u32 value; };
+vector<Window> slidingWindows(u64 h, u32 w) {
+  vector<Window> r;
+  for (int i = 62 - std::countl_zero(h); i >= 0; ) {
+    if (!((h >> i) & 1)) { --i; continue; }
+    int l = std::max(i - int(w) + 1, 0);
+    while (!((h >> l) & 1)) { ++l; }
+    r.push_back({l, u32((h >> l) & ((u64(1) << (i - l + 1)) - 1))});
+    i = l - 1;
+  }
+  return r;
+}
+
+}
+
+void Gpu::expSlidingWindow4Device(Buffer<Word>& io, u64 h, Buffer<double>& lowM, vector<Buffer<double>>& table, Buffer<Word>& scratch) {
+  assert(table.size() >= 2);
+  if (h <= 1) {
+    if (h == 0) { writeIn(io, makeWords(E, 1)); }
+    mulPreTransformed(io, lowM);
+    return;
+  }
+
+  // The window of the least cost (in passes, a squaring or a Low multiplication each):  the table's build, a squaring and
+  // 2^(w-1) - 1 multiplications (none for w = 1), and a multiplication per window.  The squarings of h are the same for every w.
+  u32 w = 1;
+  size_t bestCost = slidingWindows(h, 1).size();
+  for (u32 ww = 2; ww <= 4 && (size_t(1) << (ww - 1)) + 1 <= table.size(); ++ww) {
+    size_t const cost = slidingWindows(h, ww).size() + (size_t(1) << (ww - 1));
+    if (cost < bestCost) { bestCost = cost; w = ww; }
+  }
+  u32 const nOdd = 1u << (w - 1);       // table[j] = a^(2j+1);  table[nOdd] = a^2 while building
+
+  // The table:  a and a^2 snapshotted from one chain, then a^3, a^5, .. by multiplications by a^2, each snapshotted
+  scratch << io;
+  if (w == 1) {
+    runChain(scratch, {{ChainOp::SNAP, &table[0]}});
+  } else {
+    Buffer<double>& lowSq = table[nOdd];
+    runChain(scratch, {{ChainOp::SNAP, &table[0]}, {ChainOp::SQ}, {ChainOp::SNAP, &lowSq}});
+    if (nOdd > 1) {
+      scratch << io;
+      vector<ChainOp> ops;
+      for (u32 j = 1; j < nOdd; ++j) {
+        ops.push_back({ChainOp::MUL, &lowSq});
+        ops.push_back({ChainOp::SNAP, &table[j]});
+      }
+      runChain(scratch, ops);
+    }
+  }
+
+  // io holds a, the top bit of h
+  vector<ChainOp> ops;
+  int bit = 62 - std::countl_zero(h);
+  for (const Window& win : slidingWindows(h, w)) {
+    for (; bit >= win.low; --bit) { ops.push_back({ChainOp::SQ}); }
+    ops.push_back({ChainOp::MUL, &table[(win.value - 1) / 2]});
+  }
+  for (; bit >= 0; --bit) { ops.push_back({ChainOp::SQ}); }
+  ops.push_back({ChainOp::MUL, &lowM});
+  runChain(io, ops);
+}
+
+void Gpu::multiExpShamirGroupedDevice(Buffer<Word>& out, const vector<proof::U128>& exps, const vector<u32>& groupSizes,
+                                      const std::function<void(u32, Buffer<Word>&)>& loadBase,
+                                      vector<Buffer<double>>& lowPool, vector<Buffer<Word>>& wordPool) {
+  // The tables, a group at a time:  entry s (a non-empty subset of the group's bases, as a bit mask) = the product of those bases.
+  // A subset of more than one base is the one without its highest base times that base's entry; when it has subsets after it (its
+  // highest base is not the group's last) its words are kept for them, otherwise it is snapshotted straight from the product.
+  vector<vector<Buffer<double>*>> tables;
+  size_t nextLow = 0;
+  u32 first = 0;
+  for (u32 g : groupSizes) {
+    assert(g >= 1 && g <= 8);
+    u32 const nEntries = (1u << g);
+    vector<Buffer<double>*> tab(nEntries, nullptr);
+    vector<Buffer<Word>*> words(nEntries, nullptr);
+    size_t nextWord = 0;
+    for (u32 s = 1; s < nEntries; ++s) {
+      assert(nextLow < lowPool.size());
+      tab[s] = &lowPool[nextLow++];
+      u32 const top = 31 - u32(std::countl_zero(s));
+      u32 const rest = s & ~(1u << top);
+      bool const keepWords = top < g - 1;
+      if (!rest) {            // a single base
+        assert(nextWord < wordPool.size());
+        words[s] = &wordPool[nextWord++];
+        loadBase(first + top, *words[s]);
+        fftForward(*tab[s], *words[s]);
+      } else if (keepWords) {
+        assert(nextWord < wordPool.size());
+        words[s] = &wordPool[nextWord++];
+        *words[s] << *words[rest];
+        mulPreTransformed(*words[s], *tab[1u << top]);
+        fftForward(*tab[s], *words[s]);
+      } else {
+        Buffer<Word>& t = out;    // a scratch until the scan below
+        t << *words[rest];
+        runChain(t, {{ChainOp::MUL, tab[1u << top]}, {ChainOp::SNAP, tab[s]}});
+      }
+    }
+    tables.push_back(std::move(tab));
+    first += g;
+  }
+  assert(first == exps.size());
+
+  // The scan:  a squaring per bit (after the first product), and a product by each group's entry of the bit's subset
+  u32 nBits = 0;
+  for (const proof::U128& e : exps) { nBits = std::max(nBits, e.bitLen()); }
+  writeIn(out, makeWords(E, 1));
+  vector<ChainOp> ops;
+  bool started = false;
+  for (u32 b = nBits; b-- > 0; ) {
+    if (started) { ops.push_back({ChainOp::SQ}); }
+    first = 0;
+    for (u32 j = 0; j < groupSizes.size(); ++j) {
+      u32 s = 0;
+      for (u32 k = 0; k < groupSizes[j]; ++k) { s |= u32(exps[first + k].bit(b)) << k; }
+      if (s) {
+        ops.push_back({ChainOp::MUL, tables[j][s]});
+        started = true;
+      }
+      first += groupSizes[j];
+    }
+  }
+  if (!ops.empty()) { runChain(out, ops); }
+}
+
+bool Gpu::verifyProofDevice(ProofStreamLoader& src, const vector<u64>& expected) {
+  assert(src.E == E);
+  u32 const power = src.power;
+  assert(power > 0);
+
+  if (args.value("PROOF_FAST", 1) == 0) {
+    log("proof verification: -use PROOF_FAST=0, the per-round verification\n");
+    return Proof::verifyLegacy(this, src, expected);
+  }
+
+  // The plan:  the largest window for A and group for B that fit in the device memory budget (as P-1 stage 2's, see
+  // Stage2::deviceBudget).  A's phase and B's phase do not overlap, so the larger of the two counts.  Word buffers held throughout:
+  // A, B, and M or the scratch.
+  constexpr size_t GRANULE = size_t(2) << 20;
+  auto granular = [](size_t b) { return (b + GRANULE - 1) / GRANULE * GRANULE; };
+  double const lowBytes = double(granular(lowBufBytes()));
+  double const wordBytes = double(granular(wordBufBytes()));
+  double const budget = Stage2::deviceBudget(shared).bytes;
+  auto fits = [&](u32 nLow, u32 nWord) { return nLow * lowBytes + (nWord + 3) * wordBytes <= budget; };
+
+  u32 window = 4;
+  while (window > 1 && !fits((1u << (window - 1)) + 2, 1)) { --window; }     // the table, a^2, M
+  u32 group = 4;
+  auto bShape = [&](u32 g, u32* nLow, u32* nWord) {
+    vector<u32> sizes;
+    for (u32 left = power; left; left -= std::min(left, g)) { sizes.push_back(std::min(left, g)); }
+    sizes.push_back(1);      // B_0, whose exponent is a single bit
+    *nLow = 0;
+    *nWord = 0;
+    for (u32 s : sizes) { *nLow += (1u << s) - 1; *nWord = std::max(*nWord, s + (s > 1 ? (1u << (s - 1)) - s : 0)); }
+    return sizes;
+  };
+  u32 nLowB = 0, nWordB = 0;
+  vector<u32> groupSizes = bShape(group, &nLowB, &nWordB);
+  while (group > 1 && !fits(nLowB, nWordB)) { groupSizes = bShape(--group, &nLowB, &nWordB); }
+
+  if (!fits(3, 1) || !fits(nLowB, nWordB)) {
+    log("proof verification: no room on the device for the tables (budget %.2f GB), the per-round verification\n", budget / (1u << 30));
+    return Proof::verifyLegacy(this, src, expected);
+  }
+
+  try {
+    Timer timer;
+    bool const isPrime = (src.B() == makeWords(E, 9));
+    Buffer<Word> bufA = makeWordBuf("proofA");
+    Buffer<Word> bufB = makeWordBuf("proofB");
+
+    // A:  A_0 = 3, A_{i+1} = A_i^h_i * M_i, each round as soon as its M_i and h_i are read and hashed
+    {
+      Buffer<Word> bufM = makeWordBuf("proofM");
+      Buffer<double> lowM = makeLowBuf("proofLowM");
+      vector<Buffer<double>> table;
+      for (u32 j = 0, n = (1u << (window - 1)) + 1; j < std::max(n, 2u); ++j) { table.push_back(makeLowBuf("proofWin")); }
+
+      for (u32 i = 0; i < power; ++i) {
+        writeIn(bufM, src.middle(i));
+        u64 const h = src.hash(i);
+        if (expected.size() > i && h != expected.at(i)) {
+          log("proof [%u] : hash expected %016" PRIx64 " != %016" PRIx64 "\n", i, expected[i], h);
+          return false;
+        }
+        fftForward(lowM, bufM);
+        if (i == 0) {
+          expBase3MulDevice(bufA, h, lowM);
+        } else {
+          expSlidingWindow4Device(bufA, h, lowM, table, bufM);      // M's words are no longer needed:  the scratch
+        }
+        if (args.verbose) { log("proof [%u] : A %016" PRIx64 ", h %016" PRIx64 "\n", i, bufResidue(bufA), h); }
+      }
+    }
+
+    // B:  B_P = B_0^(2^T) * prod M_i^(h_i 2^t_i) in one multi-exponentiation
+    {
+      proof::BShiftedExponents const be = proof::computeBShiftedExponents(E, src.allHashes());
+      vector<proof::U128> exps = be.expM;
+      exps.push_back(be.expB0);
+      vector<Buffer<double>> lowPool;
+      for (u32 j = 0; j < nLowB; ++j) { lowPool.push_back(makeLowBuf("proofTab")); }
+      vector<Buffer<Word>> wordPool;
+      for (u32 j = 0; j < nWordB; ++j) { wordPool.push_back(makeWordBuf("proofTabW")); }
+      auto loadBase = [&](u32 i, Buffer<Word>& buf) { writeIn(buf, i < power ? src.middle(i) : src.B()); };
+      multiExpShamirGroupedDevice(bufB, exps, groupSizes, loadBase, lowPool, wordPool);
+    }
+    queue.finish();
+    log("proof verification: folded %u rounds on the device in %.2fs (window %u, groups of %u)%s\n", power, timer.reset(), window, group,
+        args.verbose ? (", B "s + hex(bufResidue(bufB))).c_str() : "");
+
+    // The final squarings, A_P^(2^span), and the comparison with B_P, on the device
+    u64 const span = proof::finalSpan(E, power);
+    log("proof verification: doing %" PRIu64 " iterations\n", span);
+    expExp2BatchedDevice(bufA, u32(span));
+    bool const ok = isEqual(bufData, bufB);
+    if (ok) {
+      log("proof: %" PRIu64 " proved %s\n", E, isPrime ? "probable prime" : "composite");
+    } else {
+      log("proof: invalid (%016" PRIx64 " expected %016" PRIx64 ")\n", dataResidue(), bufResidue(bufB));
+    }
+    return ok;
+  } catch (const std::bad_alloc&) {
+    log("proof verification: the tables could not be allocated, the per-round verification\n");
+    return Proof::verifyLegacy(this, src, expected);
+  }
 }

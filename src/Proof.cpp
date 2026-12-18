@@ -48,6 +48,152 @@ ProofInfo getInfo(const fs::path& proofFile) {
   return {.power=power, .exp=E, .md5=hash};
 }
 
+Header readHeader(const fs::path& proofFile) {
+  File fi = File::openReadThrow(proofFile);
+  u64 E = 0;
+  u32 power = 0;
+  char c = 0;
+  if (fi.scanf(Proof::HEADER_v2, &power, &E, &c) != 3 || c != '\n') {
+    log("Proof file '%s' has invalid header\n", proofFile.string().c_str());
+    throw "Invalid proof header";
+  }
+  if (power == 0 || power > 64) {
+    log("Proof file '%s' has invalid power %u\n", proofFile.string().c_str(), power);
+    throw "Invalid proof header";
+  }
+  return {.power=power, .E=E};
+}
+
+BShiftedExponents computeBShiftedExponents(u64 E, const vector<u64>& hashes) {
+  u32 const power = u32(hashes.size());
+  assert(power > 0 && power < 64);
+  // s_i, the squaring of B in round i (an odd span)
+  vector<u32> s(power);
+  u64 span = E;
+  for (u32 i = 0; i < power; ++i, span = (span + 1) / 2) { s[i] = span % 2; }
+
+  BShiftedExponents r;
+  r.expM.resize(power);
+  u32 t = 0;     // s_{i+1} + ... + s_{P-1}
+  for (u32 i = power; i-- > 0; ) {
+    r.expM[i] = U128::shl(hashes[i], t);
+    t += s[i];
+  }
+  r.expB0 = U128::shl(1, t);
+  return r;
+}
+
+u64 finalSpan(u64 E, u32 power) {
+  u64 span = E;
+  for (u32 i = 0; i < power; ++i) { span = (span + 1) / 2; }
+  return span;
+}
+
+}
+
+// ---- ProofStreamLoader ----
+
+ProofStreamLoader::ProofStreamLoader(const fs::path& proofFile) : ProofStreamLoader(proofFile, proof::readHeader(proofFile)) {}
+
+ProofStreamLoader::ProofStreamLoader(const fs::path& proofFile, proof::Header header) :
+  E{header.E},
+  power{header.power},
+  path{proofFile},
+  ownMiddles(header.power),
+  hashes(header.power),
+  worker{[this](std::stop_token stop) { run(stop); }} {
+}
+
+ProofStreamLoader::ProofStreamLoader(const Proof& proof) :
+  E{proof.E},
+  power{u32(proof.middles.size())},
+  src{&proof},
+  hashes(power),
+  nRead{power + 1},
+  worker{[this](std::stop_token stop) { run(stop); }} {
+}
+
+ProofStreamLoader::~ProofStreamLoader() {
+  worker.request_stop();
+  // (the jthread joins in its destructor)
+}
+
+const Words& ProofStreamLoader::bRef() const { return src ? src->B : ownB; }
+const Words& ProofStreamLoader::middleRef(u32 i) const { return src ? src->middles[i] : ownMiddles[i]; }
+
+void ProofStreamLoader::run(std::stop_token stop) {
+  try {
+    u32 const nBytes = u32((E - 1) / 8 + 1);
+    std::optional<File> fi;
+    if (!src) {
+      fi.emplace(File::openReadThrow(path));
+      u64 fileE = 0;
+      u32 filePower = 0;
+      char c = 0;
+      if (fi->scanf(Proof::HEADER_v2, &filePower, &fileE, &c) != 3 || c != '\n' || fileE != E || filePower != power) {
+        throw "Invalid proof header";
+      }
+      ownB = fi->readBytesLE(nBytes);
+      std::lock_guard lock{mut};
+      nRead = 1;
+    }
+    cond.notify_all();
+
+    auto hash = proof::hashWords(E, bRef());
+    for (u32 i = 0; i < power; ++i) {
+      if (stop.stop_requested()) { return; }
+      if (!src) {
+        Words m = fi->readBytesLE(nBytes);
+        std::lock_guard lock{mut};
+        ownMiddles[i] = std::move(m);
+        nRead = i + 2;
+      }
+      cond.notify_all();
+      hash = proof::hashWords(E, hash, middleRef(i));
+      {
+        std::lock_guard lock{mut};
+        hashes[i] = hash[0];
+        nHashed = i + 1;
+      }
+      cond.notify_all();
+    }
+  } catch (...) {
+    {
+      std::lock_guard lock{mut};
+      error = std::current_exception();
+    }
+    cond.notify_all();
+  }
+}
+
+void ProofStreamLoader::waitFor(auto ready) {
+  std::unique_lock lock{mut};
+  cond.wait(lock, [&] { return error || ready(); });
+  if (error) { std::rethrow_exception(error); }
+}
+
+const Words& ProofStreamLoader::B() {
+  waitFor([this] { return nRead >= 1; });
+  return bRef();
+}
+
+const Words& ProofStreamLoader::middle(u32 i) {
+  assert(i < power);
+  waitFor([this, i] { return nRead >= i + 2; });
+  return middleRef(i);
+}
+
+u64 ProofStreamLoader::hash(u32 i) {
+  assert(i < power);
+  waitFor([this, i] { return nHashed > i; });
+  std::lock_guard lock{mut};
+  return hashes[i];
+}
+
+vector<u64> ProofStreamLoader::allHashes() {
+  waitFor([this] { return nHashed >= power; });
+  std::lock_guard lock{mut};
+  return hashes;
 }
 
 // ---- Proof ----
@@ -84,25 +230,31 @@ for (u32 i = 0; i < power; ++i) { middles.push_back(fi.readBytesLE(nBytes)); }
 }
 
 bool Proof::verify(Gpu *gpu, const vector<u64>& hashes) const {
-  // log("B         %016" PRIx64 "\n", res64(B));
-  // for (u32 i = 0; i < middles.size(); ++i) { log("Middle[%u] %016" PRIx64 "\n", i, res64(middles[i])); }
+  assert(!middles.empty());
+  ProofStreamLoader src{*this};
+  return gpu->verifyProofDevice(src, hashes);
+}
 
-  u32 const power = u32(middles.size());
+bool Proof::verifyFile(Gpu *gpu, const fs::path& proofFile, const vector<u64>& hashes) {
+  ProofStreamLoader src{proofFile};
+  return gpu->verifyProofDevice(src, hashes);
+}
+
+bool Proof::verifyLegacy(Gpu *gpu, ProofStreamLoader& src, const vector<u64>& hashes) {
+  u64 const E = src.E;
+  u32 const power = src.power;
   assert(power > 0);
 
-  bool const isPrime = (B == makeWords(E, 9));
+  bool const isPrime = (src.B() == makeWords(E, 9));
 
   Words A{makeWords(E, 3)};
-  Words B{this->B};
-
-  auto hash = proof::hashWords(E, B);
+  Words B{src.B()};
 
   u64 span = E;
   for (u32 i = 0; i < power; ++i, span = (span + 1) / 2) {
-    const Words& M = middles[i];
-    hash = proof::hashWords(E, hash, M);
-    u64 const h = hash[0];
-    
+    const Words& M = src.middle(i);
+    u64 const h = src.hash(i);
+
     if (hashes.size() > i && h != hashes.at(i)) {
       log("proof [%u] : hash expected %016" PRIx64 " != %016" PRIx64 "\n", i, hashes[i], h);
       return false;
@@ -114,7 +266,7 @@ bool Proof::verify(Gpu *gpu, const vector<u64>& hashes) const {
 
     if (gpu->args.verbose) { log("proof [%u] : A %016" PRIx64 ", B %016" PRIx64 ", h %016" PRIx64 "\n", i, res64(A), res64(B), h); }
   }
-    
+
   log("proof verification: doing %" PRIu64 " iterations\n", span);
   A = gpu->expExp2(A, u32(span));
 
