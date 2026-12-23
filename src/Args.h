@@ -42,7 +42,8 @@ public:
   void readConfig(const fs::path& path);
   // The REGxxxx register limit keys (see Gpu::numRegisters) and NOREG.  The C++ code reads them, never the .cl code.
   [[nodiscard]] static bool isRegisterKey(const string& k) {
-    return k == "NOREG" || k.starts_with("REGCF") || k.starts_with("REGMI") || k.starts_with("REGMO") || k.starts_with("REGTS");
+    return k == "NOREG" || k.starts_with("REGCF") || k.starts_with("REGMI") || k.starts_with("REGMO") || k.starts_with("REGTS") ||
+           k.starts_with("REGCG");
   }
   // -use 256RADIX8_W / 256RADIX8_H (default off): radix 8 rather than radix 4 at WIDTH / SMALL_HEIGHT 256
   // The C++ code reads them, never the .cl code (which sees NW and NH).

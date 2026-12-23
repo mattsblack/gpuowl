@@ -222,6 +222,13 @@ struct CudaSmLimits {
   int maxPersistingL2;          // bytes, 0 if the device has no persisting L2 (before sm_80)
 };
 CudaSmLimits cudaSmLimits();
+
+// Cooperative launches (-use COOP_GRID): whether the device has them, and the most blocks of a kernel that can be resident at once.
+// The latter is 0 for a kernel that is not cooperative (that has no grid_sync() in it).
+bool cudaSupportsCooperativeLaunch(cl_device_id id);
+u32 cudaMaxCooperativeBlocks(cl_kernel k);
+// Whether this build's CUDA toolkit can put a cooperative kernel in a graph and check that it is launched as one (CUDA 11.8 and up)
+bool cudaGraphsTakeCooperative();
 #endif
 
 

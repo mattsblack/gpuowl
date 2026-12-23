@@ -313,6 +313,60 @@ typedef volatile unsigned int atomic_uint;
 // OpenCL uses __asm(); NVRTC uses asm()
 #define __asm asm
 
+// ---- Asynchronous global-to-shared copies (cp.async, sm_80 and up) ----
+// -use CP_ASYNC=1 stages the next line in shared memory while the current one is computed (see stageLoad in middle.cl).  Off the
+// supported architectures the helpers do not exist, and stageLoad copies through registers instead.
+// * cp.async.cg copies 16 bytes, both addresses 16-byte aligned, through L2 only.  cp.async.ca also takes 8 (the FP32 and GF31
+//   elements), but goes through L1.
+// * cp_async_commit() closes the group of copies this thread issued since the last commit.  cp_async_wait(N) waits until at most the N
+//   latest groups of THIS thread are still in flight; other threads' copies need a barrier after their own wait.  N is a constant.
+// This header is not run through preprocessOpenCL, so the "n" constraint stays what it is.
+#if defined(CUDA_BACKEND) && (__CUDA_ARCH__ >= 800)
+__device__ __forceinline__ void cp_async_16(void* smem, const void* gmem) {
+  unsigned int const smem_addr = (unsigned int) __cvta_generic_to_shared(smem);
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem) : "memory");
+}
+__device__ __forceinline__ void cp_async_8(void* smem, const void* gmem) {
+  unsigned int const smem_addr = (unsigned int) __cvta_generic_to_shared(smem);
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(gmem) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+#define cp_async_wait(N) asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory")
+#endif
+
+// ---- Grid-wide barrier (-use COOP_GRID, see coop.cl) ----
+// All threads of all blocks wait for each other, and what any of them wrote to global memory before is visible to all of them after.
+// Only for kernels launched with cuLaunchCooperativeKernel:  the driver then guarantees that every block is resident.  In an ordinary
+// launch the resident blocks would spin forever for blocks that cannot start until they finish.  The backend knows such a kernel by the
+// PRPLL_GRID_SYNC comment in its PTX (see clCreateKernel).
+//
+// A sense-reversing barrier rather than cooperative_groups::this_grid().sync(), which would need the toolkit's headers at run time.
+// state is two words of device memory, zero before the kernel's first launch ever:  state[0] counts the blocks that arrived, state[1] is
+// the sense.  A block reads the sense before it arrives, so the sense it waits to see change cannot change before then.  The last
+// block to arrive resets the count and then flips the sense, which leaves the barrier ready for its next use.
+__device__ __forceinline__ void grid_sync(unsigned int* state) {
+  asm volatile("// PRPLL_GRID_SYNC\n" ::: "memory");
+  __threadfence();      // this thread's writes, before the block counts as arrived
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    volatile unsigned int* const sense = state + 1;
+    unsigned int const before = *sense;
+    __threadfence();
+    if (atomicAdd(state, 1u) == gridDim.x * gridDim.y - 1) {
+      *(volatile unsigned int*) state = 0;
+      __threadfence();  // no block may leave, and arrive again, before the count is reset
+      *sense = before ^ 1;
+    } else {
+      while (*sense == before) { }
+    }
+    __threadfence();
+  }
+  __syncthreads();
+  __threadfence();      // this thread's later reads see the other blocks' writes (also drops what its SM's L1 cache has of them)
+}
+
 // ---- sub_group / warp functions ----
 #define sub_group_broadcast(v, lane) __shfl_sync(0xFFFFFFFF, (v), (lane))
 

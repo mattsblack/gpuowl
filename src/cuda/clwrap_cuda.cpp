@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 #include <map>
+#include <set>
 #include <mutex>
 #include <atomic>
 #include <algorithm>
@@ -114,6 +115,11 @@ static void moduleRelease(CUmodule m) {
   }
 }
 
+// The functions that must be launched cooperatively, to recognize their nodes in a captured graph (see clGraphEndRecording).
+// Under a mutex because kernels are created on the parallel compile threads.
+static std::set<CUfunction> g_cooperativeFuncs;
+static std::mutex g_cooperativeMutex;
+
 // Global state for CUDA initialization
 static bool g_cudaInitialized = false;
 static void ensureCudaInit() {
@@ -138,6 +144,7 @@ static void enumerateDevices() {
   g_devices.resize(count);
   for (int i = 0; i < count; i++) {
     cuDeviceGet(&g_devices[i].dev, i);
+    g_devices[i].cooperative = supportsCooperativeLaunch(g_devices[i].dev);
   }
   g_devicesEnumerated = true;
 }
@@ -727,6 +734,14 @@ if (getenv("TRY_LDS_CARVEOUT"))
       // order the two. Read from the compiled code, this holds for a
       // cached program as much as a fresh one.
       k->pdl = ptx.find("griddepcontrol.wait", pos) < searchEnd;
+      // Likewise a kernel whose blocks wait for each other (grid_sync() in
+      // opencl_compat.cuh leaves this comment in the PTX) must be launched
+      // cooperatively, or it hangs when not all of its blocks are resident.
+      k->cooperative = ptx.find("PRPLL_GRID_SYNC", pos) < searchEnd;
+      if (k->cooperative) {
+        std::lock_guard<std::mutex> const lock(g_cooperativeMutex);
+        g_cooperativeFuncs.insert(k->func);
+      }
     }
 
     if (prpll_verbose >= 10 && (prpll_verbose >= 11 || isImportantKernel(name, prog->buildOptions))) {
@@ -761,6 +776,10 @@ if (getenv("TRY_LDS_CARVEOUT"))
 
 int clReleaseKernel(cl_kernel k) {
   if (k) {
+    if (k->cooperative) {
+      std::lock_guard<std::mutex> const lock(g_cooperativeMutex);
+      g_cooperativeFuncs.erase(k->func);
+    }
     moduleRelease(k->parentModule);
     delete k;
   }
@@ -910,8 +929,16 @@ cl_command_queue clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id
 // griddepcontrol.launch_dependents (that one's tail overlapping this one's
 // prologue), and this kernel's griddepcontrol.wait holds its reads until
 // the previous one has completed. Every other kernel is launched as before.
+//
+// A kernel that contains grid_sync() (k->cooperative) goes through
+// cuLaunchCooperativeKernel, which refuses a grid that cannot be resident
+// as a whole. Gpu::coopBlocks sized the grid so that it fits.
 static CUresult launchKernel(cl_kernel k, unsigned numBlocksX, unsigned numBlocksY, unsigned lsX, unsigned lsY,
                              CUstream stream, void** argPtrs) {
+  if (k->cooperative) {
+    if (numBlocksY != 1 || lsY != 1) { return CUDA_ERROR_INVALID_VALUE; }
+    return CudaKernelLauncher(k->func, k->name, lsX).launchCooperative(stream, numBlocksX, argPtrs);
+  }
 #if CUDA_VERSION >= 12000
   if (k->pdl) {
     CUlaunchAttribute attr{};
@@ -1424,6 +1451,21 @@ int clSetKernelArgSVMPointer(cl_kernel k, unsigned pos, const void* ptr) {
 
 } // extern "C"
 
+u32 cudaMaxCooperativeBlocks(cl_kernel k) {
+  ensureContextCurrent();
+  return k->cooperative ? CudaKernelLauncher(k->func, k->name, k->reqWorkGroupSize).maxCooperativeBlocks() : 0;
+}
+
+bool cudaSupportsCooperativeLaunch(cl_device_id id) { return id->cooperative; }
+
+bool cudaGraphsTakeCooperative() {
+#if CUDA_VERSION >= 11080
+  return true;
+#else
+  return false;
+#endif
+}
+
 KernelResources cudaKernelResources(cl_kernel k) {
   ensureContextCurrent();
   KernelResources r{};
@@ -1674,11 +1716,44 @@ int clGraphBeginRecording(cl_command_queue q) {
   return clResult("clGraphBeginRecording", r);
 }
 
+// A graph launches a cooperative kernel's node cooperatively only if the node has the cooperative attribute.  Capturing
+// cuLaunchCooperativeKernel sets it; make sure, before the graph is instantiated, as an ordinary launch would hang the GPU in
+// grid_sync.  clGraphRepeat's child graphs are clones of the checked graph and keep the nodes' attributes.
+static CUresult checkCooperativeNodes([[maybe_unused]] CUgraph graph) {
+#if CUDA_VERSION >= 11080
+  std::lock_guard<std::mutex> const lock(g_cooperativeMutex);
+  if (g_cooperativeFuncs.empty()) { return CUDA_SUCCESS; }
+  size_t n = 0;
+  CUresult r = cuGraphGetNodes(graph, nullptr, &n);
+  if (r != CUDA_SUCCESS || !n) { return r; }
+  std::vector<CUgraphNode> nodes(n);
+  r = cuGraphGetNodes(graph, nodes.data(), &n);
+  for (size_t i = 0; i < n && r == CUDA_SUCCESS; ++i) {
+    CUgraphNodeType type;
+    r = cuGraphNodeGetType(nodes[i], &type);
+    if (r != CUDA_SUCCESS || type != CU_GRAPH_NODE_TYPE_KERNEL) { continue; }
+    CUDA_KERNEL_NODE_PARAMS params{};
+    r = cuGraphKernelNodeGetParams(nodes[i], &params);
+    if (r != CUDA_SUCCESS || !g_cooperativeFuncs.contains(params.func)) { continue; }
+    CUlaunchAttributeValue value{};
+    r = cuGraphKernelNodeGetAttribute(nodes[i], CU_LAUNCH_ATTRIBUTE_COOPERATIVE, &value);
+    if (r == CUDA_SUCCESS && !value.cooperative) {
+      value.cooperative = 1;
+      r = cuGraphKernelNodeSetAttribute(nodes[i], CU_LAUNCH_ATTRIBUTE_COOPERATIVE, &value);
+    }
+  }
+  return r;
+#else
+  return CUDA_SUCCESS;   // clDefines does not combine the two then, see cudaGraphsTakeCooperative
+#endif
+}
+
 int clGraphEndRecording(cl_command_queue q, cl_graph* graph) {
   ensureContextCurrent();
   auto* g = new _cl_graph;
   g->queue = q;
   CUresult r = cuStreamEndCapture(q->stream, &g->graph);
+  if (r == CUDA_SUCCESS) { r = checkCooperativeNodes(g->graph); }
 #if CUDA_VERSION >= 12000
   if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, 0);
 #elif CUDA_VERSION >= 11040

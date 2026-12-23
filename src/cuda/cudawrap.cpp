@@ -92,9 +92,14 @@ std::string getShortInfo(CUdevice dev) {
   return buf;
 }
 
+bool supportsCooperativeLaunch(CUdevice dev) {
+  int supported = 0;
+  return cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, dev) == CUDA_SUCCESS && supported;
+}
+
 // ---- Context ----
 
-CudaContext::CudaContext(CUdevice dev) : device(dev) {
+CudaContext::CudaContext(CUdevice dev) : device(dev), cooperative(supportsCooperativeLaunch(dev)) {
 #if CUDA_VERSION >= 13000
   CUctxCreateParams params{};
   CU_CHECK(cuCtxCreate_v4(&ctx, &params, CU_CTX_SCHED_BLOCKING_SYNC, dev));
@@ -535,4 +540,21 @@ void CudaKernelLauncher::launch(CUstream stream, u32 gridSize, void** args, u32 
                            args,              // kernel arguments
 			   nullptr));         // extra
 #endif
+}
+
+u32 CudaKernelLauncher::maxCooperativeBlocks(u32 sharedMem) const {
+  CUdevice dev{};
+  if (!func || !blockSize || cuCtxGetDevice(&dev) != CUDA_SUCCESS || !supportsCooperativeLaunch(dev)) { return 0; }
+  int maxBlocksPerSM = 0, numSMs = 0;
+  if (cuOccupancyMaxActiveBlocksPerMultiprocessor(&maxBlocksPerSM, func, int(blockSize), sharedMem) != CUDA_SUCCESS) { return 0; }
+  if (cuDeviceGetAttribute(&numSMs, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) != CUDA_SUCCESS) { return 0; }
+  return maxBlocksPerSM > 0 && numSMs > 0 ? u32(maxBlocksPerSM) * u32(numSMs) : 0;
+}
+
+CUresult CudaKernelLauncher::launchCooperative(CUstream stream, u32 gridSize, void** args, u32 sharedMem) const {
+  return cuLaunchCooperativeKernel(func,
+                                   gridSize, 1, 1,    // grid dimensions
+                                   blockSize, 1, 1,   // block dimensions
+                                   sharedMem,         // shared memory bytes
+                                   stream, args);
 }

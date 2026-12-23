@@ -91,8 +91,8 @@ private:
                          const std::map<std::string, int>* fwdOcc = nullptr, int fwdDir = 0);
 
   // Retune the settings of one tune.txt entry that retune selects: first those that change the kernels (INPLACE, NTT_WEIGHT_TABLE,
-  // TILE64, TILE32), then MULTI_Q with (CUDA) L2PERSIST, then the register limits with WMUL and TAIL_KERNELS (regTuneEntry).  Returns
-  // the new entry.
+  // TILE64, TILE32), then MULTI_Q with (CUDA) L2PERSIST, then the register limits with WMUL and TAIL_KERNELS (regTuneEntry), then
+  // (CUDA) CP_ASYNC and COOP_GRID.  Returns the new entry.
   TuneEntry retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm);
 
 public:

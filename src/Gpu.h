@@ -195,6 +195,11 @@ private:
   Kernel kfftMidOutGF61;
   Kernel kfftWGF61;
 
+  /* COOP_GRID:  fftMiddleIn, tailSquare and fftMiddleOut in one kernel (coop.cl), by data type */
+  Kernel kcoopBottom;
+  Kernel kcoopBottomGF31;
+  Kernel kcoopBottomGF61;
+
   /* Kernels dealing with the FP data and product of NTT primes */
   Kernel kfftP;
   Kernel kCarryA;
@@ -238,6 +243,8 @@ private:
   bool graphs;
   bool zero_q;          // TAIL_KERNELS 11 or 13: the tail*Zero kernels run in their own queue(s), see replay_one
   u32 msplit;           // MSPLIT as adjusted for this FFT (see clDefines):  1 when the 64-bit type's middle kernels run split
+  u32 coop_grid;        // COOP_GRID as adjusted for this FFT (see clDefines):  0 = separate kernels, 1 = fused if one block per workgroup
+                        // can be resident, 2 = fused with as many blocks as can be
   // Twiddles: trigonometry constant buffers, used in FFTs.
   // The twiddles depend only on FFT config and do not depend on the exponent.
   // It is important to generate the height trigs before the width trigs because width trigs can be a subset of the height trigs
@@ -259,6 +266,8 @@ private:
   // Carry buffers, used in carry and fusedCarry.
   Buffer<i64> bufCarry;  // Carry shuttle.
   Buffer<int> bufReady;  // Per-group ready flag for stairway carry propagation.
+
+  Buffer<int> bufGridSync;  // COOP_GRID:  grid_sync()'s arrival count and sense
 
   // Small aux buffers.
   Buffer<Word> bufSmallOut;
@@ -302,6 +311,8 @@ private:
   void mergeQueue();
   void endBottomHalf();
   void replay();
+  u32 coopBlocks(int cache_group);      // COOP_GRID:  the grid size of the type's fused kernel, 0 to run the separate kernels
+  int coopGrid[4]{-1, -1, -1, -1};      // coopBlocks' answers by cache group, -1 = not asked yet
   void replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Queue *q = nullptr, int base = 0, int kernelsToExecuteX = 0, int kernelsToExecuteY = 1);
   int replay_next_arg(enum BOTTOM_HALF_KERNELS kern, int arg);
 
@@ -465,7 +476,8 @@ public:
 private:
   u32 getProofPower(u64 k);
   void doBigLog(u64 k, u64 res, bool checkOK, float secsPerIt, u64 nIters, u32 nErrors);
-  enum WHICH_KERNEL {CARRYFUSED=0, MIDIN=1, MIDIN31=2, MIDIN61=3, TAIL=4, TAIL31=5, TAIL61=6, MIDOUT=7, MIDOUT31=8, MIDOUT61=9};
+  enum WHICH_KERNEL {CARRYFUSED=0, MIDIN=1, MIDIN31=2, MIDIN61=3, TAIL=4, TAIL31=5, TAIL61=6, MIDOUT=7, MIDOUT31=8, MIDOUT61=9,
+                     COOP=10, COOP31=11, COOP61=12};
   [[nodiscard]] string regKey(enum WHICH_KERNEL which_kernel) const;
   string numRegisters(enum WHICH_KERNEL which_kernel);
   string amdRegisterOption(enum WHICH_KERNEL which_kernel, int override_regs);

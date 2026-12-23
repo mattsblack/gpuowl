@@ -48,6 +48,15 @@ public:
   // never does.
   void prefetch() { if (!kernel && !pendingKernel.valid()) { startLoad(compiler); } }
 
+  // Finish loading the kernel now.  Returns its workgroup size.
+  u32 load() {
+    if (!kernel) {
+      if (!pendingKernel.valid()) { startLoad(compiler); }
+      finishLoad();
+    }
+    return groupSize;
+  }
+
   [[nodiscard]] bool isLoaded() const { return bool(kernel); }
   [[nodiscard]] cl_kernel handle() const { return kernel.get(); }
   [[nodiscard]] const TimeInfo* getTimeInfo() const { return timeInfo; }

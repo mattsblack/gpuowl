@@ -1,10 +1,14 @@
 // Copyright (C) Mihai Preda and George Woltman
 
 #include "base.cl"
+#if !COOP_HAVE_MIDDLE
 #include "fft-middle.cl"
+#endif
 
+#if !COOP_HAVE_MIDDLE          // coop.cl includes this file along with others that need middle.cl
 #define INCLUDE_FILE "middle.cl"
 #include "expand.cl"
+#endif
 #include "msplit.cl"
 
 #if !INPLACE                   // Original implementation (not in place)
@@ -326,7 +330,7 @@ void map_striping_group_id(u32 base_lo, u32 g, u32 *startx, u32 *starty) {
 
 #if FFT_FP64 && !MSPLIT_FP64
 
-KERNEL_CAP((TILE64*TILE64)) fftMiddleOut(PA_MO(T2) out, PA_MO(T2) in, u32 base, Trig trig) {
+KERNEL_CAP((TILE64*TILE64)) fftMiddleOut(COOP_PARAMS PA_MO(T2) out, PA_MO(T2) in, u32 base, Trig trig) {
   assert(out == in);
   T2 u[MIDDLE];
 
@@ -373,7 +377,7 @@ KERNEL_CAP((TILE64*TILE64)) fftMiddleOut(PA_MO(T2) out, PA_MO(T2) in, u32 base, 
   dependentLaunch();       // Next kernel will be carryFused which must dependentLaunchWait before reading data
 
   // Transpose the x and y values
-  local T2 lds[(TILE64*TILE64)];
+  KERNEL_LDS(T2, lds, (TILE64*TILE64));
   middleShuffle(lds, u);
 
   writeMiddleOutLine(out, u, y, x);
@@ -388,7 +392,7 @@ KERNEL_CAP((TILE64*TILE64)) fftMiddleOut(PA_MO(T2) out, PA_MO(T2) in, u32 base, 
 
 #if FFT_FP32
 
-KERNEL_CAP((TILE32*TILE32)) fftMiddleOut(PA_MO(T2) out, PA_MO(T2) in, u32 base, Trig trig) {
+KERNEL_CAP((TILE32*TILE32)) fftMiddleOut(COOP_PARAMS PA_MO(T2) out, PA_MO(T2) in, u32 base, Trig trig) {
   assert(out == in);
   F2 u[MIDDLE];
 
@@ -436,7 +440,7 @@ KERNEL_CAP((TILE32*TILE32)) fftMiddleOut(PA_MO(T2) out, PA_MO(T2) in, u32 base, 
   dependentLaunch();       // Next kernel will be carryFused which must dependentLaunchWait before reading data
 
   // Transpose the x and y values
-  local F2 lds[(TILE32*TILE32)];
+  KERNEL_LDS(F2, lds, (TILE32*TILE32));
   middleShuffle(lds, u);
 
   writeMiddleOutLine(outF2, u, y, x);
@@ -451,7 +455,7 @@ KERNEL_CAP((TILE32*TILE32)) fftMiddleOut(PA_MO(T2) out, PA_MO(T2) in, u32 base, 
 
 #if NTT_GF31
 
-KERNEL_CAP((TILE32*TILE32)) fftMiddleOutGF31(PA_MO(T2) out, PA_MO(T2) in, u32 base, Trig trig) {
+KERNEL_CAP((TILE32*TILE32)) fftMiddleOutGF31(COOP_PARAMS PA_MO(T2) out, PA_MO(T2) in, u32 base, Trig trig) {
   assert(out == in);
   GF31 u[MIDDLE];
 
@@ -496,7 +500,7 @@ KERNEL_CAP((TILE32*TILE32)) fftMiddleOutGF31(PA_MO(T2) out, PA_MO(T2) in, u32 ba
   dependentLaunch();       // Next kernel will be carryFused which must dependentLaunchWait before reading data
 
   // Transpose the x and y values
-  local GF31 lds[(TILE32*TILE32)];
+  KERNEL_LDS(GF31, lds, (TILE32*TILE32));
   middleShuffle(lds, u);
 
   writeMiddleOutLine(out31, u, y, x);
@@ -511,7 +515,7 @@ KERNEL_CAP((TILE32*TILE32)) fftMiddleOutGF31(PA_MO(T2) out, PA_MO(T2) in, u32 ba
 
 #if NTT_GF61 && !MSPLIT_GF61
 
-KERNEL_CAP((TILE64*TILE64)) fftMiddleOutGF61(PA_MO(T2) out, PA_MO(T2) in, u32 base, Trig trig) {
+KERNEL_CAP((TILE64*TILE64)) fftMiddleOutGF61(COOP_PARAMS PA_MO(T2) out, PA_MO(T2) in, u32 base, Trig trig) {
   assert(out == in);
   GF61 u[MIDDLE];
 
@@ -559,7 +563,7 @@ KERNEL_CAP((TILE64*TILE64)) fftMiddleOutGF61(PA_MO(T2) out, PA_MO(T2) in, u32 ba
   dependentLaunch();       // Next kernel will be carryfused which must dependentLaunchWait before reading data
 
   // Transpose the x and y values
-  local GF61 lds[(TILE64*TILE64)];
+  KERNEL_LDS(GF61, lds, (TILE64*TILE64));
   middleShuffle(lds, u);
 
   writeMiddleOutLine(out61, u, y, x);

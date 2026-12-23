@@ -5,12 +5,26 @@
 
 #define INCLUDE_FILE "tailutil.cl"
 #include "expand.cl"
+#if !COOP_HAVE_MIDDLE            // coop.cl has already included it
 #define INCLUDE_FILE "middle.cl"
 #include "expand.cl"
+#endif
+
+// -use CP_ASYNC=1:  the single-wide kernels (TAIL_KERNELS 0 and 1) load line v into local memory while they compute fft_HEIGHT1 of line u.
+// Without it they read both lines first.  In the double-wide kernels a thread has only one line, so there is nothing to overlap.
+#if CP_ASYNC_H
+#define STAGE_LOCAL(type) local type stage[SMALL_HEIGHT]
+#define START_LINE_V(in, v, line) stageTailFusedLine(in, stage, line, me)
+#define FINISH_LINE_V(v) unstageTailFusedLine(stage, v, me)
+#else
+#define STAGE_LOCAL(type)
+#define START_LINE_V(in, v, line) readTailFusedLine(in, v, line, me)
+#define FINISH_LINE_V(v)
+#endif
 
 // If not doing L2 stripes, process the lines in any order.
 // If L2 striping, process lines output by fftMiddleIn.  fftMiddleIn outputs 16 * MIDDLE tailSquare lines.
-u32 get_line_number(u32 base) {
+u32 get_line_number(COOP_PARAMS u32 base) {
 #if PFA
   return pfaTailLine(get_group_id(0), SINGLE_KERNEL);
 #endif
@@ -172,12 +186,13 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
   const u32 H = ND / SMALL_HEIGHT;
 
   T2 u[NH], v[NH];
+  STAGE_LOCAL(T2);
 
 #if PFA
   u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
   u32 line2 = line1 ? pfaFpTailPartner(line1) : PFA_TW / 2;
 #else
-  u32 line1 = get_line_number(base);
+  u32 line1 = get_line_number(COOP_ARGS base);
   u32 line2 = line1 ? H - line1 : (H / 2);
 #endif
   u32 memline1 = transPos(line1, MIDDLE, WIDTH);
@@ -188,7 +203,7 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
   dependentLaunchWait();   // Previous kernel was fftMiddleInFP64 that launched dependents before writing FP64 data
 
   readTailFusedLine(in, u, line1, me);
-  readTailFusedLine(in, v, line2, me);
+  START_LINE_V(in, v, line2);
 
 #if FFT_VARIANT_H != 0
   T2 w;
@@ -200,6 +215,7 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
 
   u32 zerohack = ZEROHACK_H * (u32) get_group_id(0) / 131072;
   fft_HEIGHT1(lds + zerohack, u, smallTrig + zerohack, w, 1, me);
+  FINISH_LINE_V(v);
   fft_HEIGHT1(lds + zerohack, v, smallTrig + zerohack, w, 1, me);
 
   // Compute trig values from scratch.  Good on GPUs with high DP throughput.
@@ -273,8 +289,8 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
 
 #else
 
-KERNEL_CAP(G_H * 2) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTrig) {
-  local T2 lds[LDS_BYTES(2) / sizeof(T2)];
+KERNEL_CAP(G_H * 2) tailSquare(COOP_PARAMS PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTrig) {
+  KERNEL_LDS(T2, lds, LDS_BYTES(2) / sizeof(T2));
   LDSinit(lds, 2);
 
   const u32 H = ND / SMALL_HEIGHT;
@@ -285,7 +301,7 @@ KERNEL_CAP(G_H * 2) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
   u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
   u32 line_v = line_u ? pfaFpTailPartner(line_u) : PFA_TW / 2;
 #else
-  u32 line_u = get_line_number(base);
+  u32 line_u = get_line_number(COOP_ARGS base);
   u32 line_v = line_u ? H - line_u : (H / 2);
 #endif
   u32 me = get_local_id(0);
@@ -494,12 +510,13 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
   TrigFP32 smallTrigF2 = (TrigFP32) smallTrig;
 
   F2 u[NH], v[NH];
+  STAGE_LOCAL(F2);
 
 #if PFA
   u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
   u32 line2 = line1 ? pfaFpTailPartner(line1) : PFA_TW / 2;
 #else
-  u32 line1 = get_line_number(base);
+  u32 line1 = get_line_number(COOP_ARGS base);
   u32 line2 = line1 ? H - line1 : (H / 2);
 #endif
   u32 memline1 = transPos(line1, MIDDLE, WIDTH);
@@ -510,10 +527,11 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
   dependentLaunchWait();   // Previous kernel was fftMiddleInFP32 that launched dependents before writing FP32 data
 
   readTailFusedLine(inF2, u, line1, me);
-  readTailFusedLine(inF2, v, line2, me);
+  START_LINE_V(inF2, v, line2);
 
   u32 zerohack = ZEROHACK_H * (u32) get_group_id(0) / 131072;
   fft_HEIGHT1(lds + zerohack, u, smallTrigF2 + zerohack, 1, me);
+  FINISH_LINE_V(v);
   fft_HEIGHT1(lds + zerohack, v, smallTrigF2 + zerohack, 1, me);
 
   // Compute trig values from scratch.  Good on GPUs with high FP throughput.
@@ -587,8 +605,8 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
 
 #else
 
-KERNEL_CAP(G_H * 2) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTrig) {
-  local F2 lds[LDS_BYTES(2) / sizeof(F2)];
+KERNEL_CAP(G_H * 2) tailSquare(COOP_PARAMS PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTrig) {
+  KERNEL_LDS(F2, lds, LDS_BYTES(2) / sizeof(F2));
   LDSinit(lds, 2);
 
   const u32 H = ND / SMALL_HEIGHT;
@@ -603,7 +621,7 @@ KERNEL_CAP(G_H * 2) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
   u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
   u32 line_v = line_u ? pfaFpTailPartner(line_u) : PFA_TW / 2;
 #else
-  u32 line_u = get_line_number(base);
+  u32 line_u = get_line_number(COOP_ARGS base);
   u32 line_v = line_u ? H - line_u : (H / 2);
 #endif
   u32 me = get_local_id(0);
@@ -819,8 +837,9 @@ KERNEL_CAP(G_H) tailSquareGF31(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
   TrigGF31 smallTrig31 = (TrigGF31) (smallTrig + DISTHTRIGGF31);
 
   GF31 u[NH], v[NH];
+  STAGE_LOCAL(GF31);
 
-  u32 line1 = get_line_number(base);
+  u32 line1 = get_line_number(COOP_ARGS base);
   u32 line2 = TAIL_PARTNER(line1);
   u32 memline1 = transPos(line1, MIDDLE, WIDTH);
   u32 memline2 = transPos(line2, MIDDLE, WIDTH);
@@ -830,10 +849,11 @@ KERNEL_CAP(G_H) tailSquareGF31(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
   dependentLaunchWait();   // Previous kernel was fftMiddleInGF31 that launched dependents before writing GF31 data
 
   readTailFusedLine(in31, u, line1, me);
-  readTailFusedLine(in31, v, line2, me);
+  START_LINE_V(in31, v, line2);
 
   u32 zerohack = ZEROHACK_H * (u32) get_group_id(0) / 131072;
   fft_HEIGHT1(lds + zerohack, u, smallTrig31 + zerohack, 1, me);
+  FINISH_LINE_V(v);
   fft_HEIGHT1(lds + zerohack, v, smallTrig31 + zerohack, 1, me);
 
   // Do a little bit of memory access and a little bit of math.
@@ -894,8 +914,8 @@ KERNEL_CAP(G_H) tailSquareGF31(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
 
 #else
 
-KERNEL_CAP(G_H * 2) tailSquareGF31(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTrig) {
-  local GF31 lds[LDS_BYTES(2) / sizeof(GF31)];
+KERNEL_CAP(G_H * 2) tailSquareGF31(COOP_PARAMS PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTrig) {
+  KERNEL_LDS(GF31, lds, LDS_BYTES(2) / sizeof(GF31));
   LDSinit(lds, 2);
 
   const u32 H = ND / SMALL_HEIGHT;
@@ -906,7 +926,7 @@ KERNEL_CAP(G_H * 2) tailSquareGF31(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig 
 
   GF31 u[NH];
 
-  u32 line_u = get_line_number(base);
+  u32 line_u = get_line_number(COOP_ARGS base);
   u32 line_v = TAIL_PARTNER(line_u);
   u32 me = get_local_id(0);
   u32 lowMe = me % G_H;  // lane-id in one of the two halves (half-workgroups).
@@ -1168,8 +1188,9 @@ KERNEL_CAP(G_H) tailSquareGF61(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
   TrigGF61 smallTrig61 = (TrigGF61) (smallTrig + DISTHTRIGGF61);
 
   GF61 u[NH], v[NH];
+  STAGE_LOCAL(GF61);
 
-  u32 line1 = get_line_number(base);
+  u32 line1 = get_line_number(COOP_ARGS base);
   u32 line2 = TAIL_PARTNER(line1);
   u32 memline1 = transPos(line1, MIDDLE, WIDTH);
   u32 memline2 = transPos(line2, MIDDLE, WIDTH);
@@ -1179,10 +1200,11 @@ KERNEL_CAP(G_H) tailSquareGF61(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
   dependentLaunchWait();   // Previous kernel was fftMiddleInGF61 that launched dependents before writing GF61 data
 
   readTailFusedLine(in61, u, line1, me);
-  readTailFusedLine(in61, v, line2, me);
+  START_LINE_V(in61, v, line2);
 
   u32 zerohack = ZEROHACK_H * (u32) get_group_id(0) / 131072;
   fft_HEIGHT1(lds + zerohack, u, smallTrig61 + zerohack, 1, me);
+  FINISH_LINE_V(v);
   fft_HEIGHT1(lds + zerohack, v, smallTrig61 + zerohack, 1, me);
 
   // Do a little bit of memory access and a little bit of math.
@@ -1243,8 +1265,8 @@ KERNEL_CAP(G_H) tailSquareGF61(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
 
 #else
 
-KERNEL_CAP(G_H * 2) tailSquareGF61(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTrig) {
-  local GF61 lds[LDS_BYTES(2) / sizeof(GF61)];
+KERNEL_CAP(G_H * 2) tailSquareGF61(COOP_PARAMS PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTrig) {
+  KERNEL_LDS(GF61, lds, LDS_BYTES(2) / sizeof(GF61));
   LDSinit(lds, 2);
 
   const u32 H = ND / SMALL_HEIGHT;
@@ -1255,7 +1277,7 @@ KERNEL_CAP(G_H * 2) tailSquareGF61(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig 
 
   GF61 u[NH];
 
-  u32 line_u = get_line_number(base);
+  u32 line_u = get_line_number(COOP_ARGS base);
   u32 line_v = TAIL_PARTNER(line_u);
   u32 me = get_local_id(0);
   u32 lowMe = me % G_H;  // lane-id in one of the two halves (half-workgroups).

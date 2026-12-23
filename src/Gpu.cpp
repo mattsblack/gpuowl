@@ -350,6 +350,12 @@ ROE_SIZE = 100000,
 CARRY_SIZE = 100000
 };
 
+// Bytes of local memory of wide lines' shuffles, each of g * radix values (fftbase.cl's LDS_BYTES(wide) with LDSMUL=1)
+static u64 shuflLdsBytes(u32 wide, u32 g, u32 radix, u32 shufl, bool ldspad) {
+  u32 const pad = !ldspad ? 0 : radix == 4 ? (shufl == 4 ? g - 16 : 12) : shufl >= 16 ? 7 : g == 256 ? (shufl == 4 ? 252 : 126) : 56;
+  return u64(wide) * (g * radix + pad) * shufl;
+}
+
 static bool fitWidthLds(cl_device_id id, const FFTShape& shape, u32 nW, map<string, string>& config, u32& wmul, bool doLog, bool throwOnFail) {
   auto val = [&config](const char* key, u32 dflt) { auto it = config.find(key); return it == config.end() ? dflt : u32(atoi(it->second.c_str())); };
   u32 shufl_bytes_w = val("SHUFL_BYTES_W", 8);
@@ -411,10 +417,7 @@ static bool fitHeightLds(cl_device_id id, const FFTShape& shape, u32 nH, map<str
   u32 shufl = val("SHUFL_BYTES_H", 8);
   bool const hadPad = val("LDSPAD_H", 1) != 0;
   bool ldspad = hadPad;
-  auto need = [&](u32 wide) {
-    u32 const pad = !ldspad ? 0 : nH == 4 ? (shufl == 4 ? g_h - 16 : 12) : shufl >= 16 ? 7 : g_h == 256 ? (shufl == 4 ? 252 : 126) : 56;
-    return u64(wide) * (g_h * nH + pad) * shufl;
-  };
+  auto need = [&](u32 wide) { return shuflLdsBytes(wide, g_h, nH, shufl, ldspad); };
   u64 const before = need(tail_single_wide ? 1 : 2);
   bool const wasSingle = tail_single_wide;
   while (val("LDSMUL_H", 1) <= 1 && need(tail_single_wide ? 1 : 2) > local_mem) {
@@ -441,7 +444,7 @@ static bool fitHeightLds(cl_device_id id, const FFTShape& shape, u32 nH, map<str
 // every later Gpu, e.g. once -tune timed a PFA FFT (which turns L2_STRIPING off) every later timing would also run without L2_STRIPING.
 string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 nH, const vector<KeyVal>& extraConf, u64 E, bool doLog,
                  bool &tail_single_wide, bool &tail_single_kernel, u32 &in_place, u32 &in_place64, u32 &in_place32, u32 &pad_size, u32 &wmul,
-                 u32 &multi_q, u32 &l2_striping, bool &graphs, bool &zero_q, u32 &msplit) {
+                 u32 &multi_q, u32 &l2_striping, bool &graphs, bool &zero_q, u32 &msplit, u32 &coop_grid) {
   map<string, string> config;
 
   // Highest priority is the requested "extra" conf
@@ -462,6 +465,8 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // Validate -use options.  Keys that act only in the CUDA build are listed here rather than in the list below, so that the
   // OpenCL build can say that they do nothing instead of silently ignoring them.
   initializer_list<string> const cudaOnlyKeys = {
+                              "COOP_GRID",              // CUDA: fftMiddleIn, tailSquare and fftMiddleOut fused in one cooperative kernel (see coop.cl)
+                              "CP_ASYNC",               // CUDA, sm_80+: load lines into shared memory with cp.async while computing (see middle.cl)
                               "GRAPHS",
                               "GRAPH_BATCH",            // CUDA, GRAPHS=1: squarings per graph launch (1-256), set by -tune
                               "L1CUDA",
@@ -491,6 +496,8 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "MIDDLE_CHAIN61",
                               "TABMUL_CHAIN61",         // 1: tabMul's GF61 twiddles chained (see base.cl)
                               "CMUL61",                 // How the GF61 twiddle tables are stored (see base.cl), to be tuned
+                              "COOP_BLOCKS",            // Developer, COOP_GRID: at most this many blocks.  In the OpenCL build this many, to test coop.cl (see coopBlocks)
+                              "CP_ASYNC_W","CP_ASYNC_H",  // Developer: CP_ASYNC's defines for carryFused / tailSquare, to test the kernels in the OpenCL build
                               "CS_FENCE",               // Device-scope fences in carryFused's hand-offs (see carryfused.cl).  Required for Intel Arc GPUs.
                               "CS_ATOMIC",              // Experimental: carryFused's carry shuttle accessed with atomics (see carryfused.cl)
                               "PRPPM1",                 // Developer: PRPPM1=0, no P-1 inside PRP tests (Task.cpp, prpPm1Bounds)
@@ -550,7 +557,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
       log("Warning: -use TABMUL_CHAIN61=%s:  only 0 and 1 now.  The Karatsuba terms (2) and the scaled tables are CMUL61WHERE and CMUL61\n", v.c_str());
     }
 #if !CUDA_BACKEND
-    if (isCudaOnly) { log("Note: -use %s has no effect in this OpenCL build (CUDA only)\n", k.c_str()); }
+    if (isCudaOnly && !(k == "COOP_GRID" && config.contains("COOP_BLOCKS"))) { log("Note: -use %s has no effect in this OpenCL build (CUDA only)\n", k.c_str()); }
 #endif
     // Load/store types 2 and up are PTX cache hints; elsewhere they compile to plain loads and stores (see base.cl, and tune.cpp
     // which does not try them).
@@ -758,13 +765,77 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
     }
   }
 
+  // CP_ASYNC=1:  carryFused (CP_ASYNC_W) and tailSquare (CP_ASYNC_H) load their next line into local memory with cp.async while they compute on
+  // the current one.  That takes a kernel whose threads read more than one line:  carryFused of an FFT with more than one number type,
+  // and the single-wide tailSquare (TAIL_KERNELS 0 or 1).  The staged line must fit in local memory beside the shuffles'.
+  if (u32 const cpAsync = configValue("CP_ASYNC", 0); cpAsync > 1) {
+    log("Invalid CP_ASYNC=%u, must be 0 or 1\n", cpAsync);
+    throw "invalid CP_ASYNC";
+  } else if (cpAsync) {
+#if CUDA_BACKEND
+    bool ok = false;
+    string const why = getNvidiaComputeCapability(id) < 800 ? "needs an sm_80 or newer GPU" : !in_place ? "needs an in place FFT" :
+                       configValue("NO_ASM", 0) ? "needs PTX (NO_ASM=0)" : "";
+    if (why.empty()) {
+      u64 const limit = getLocalMemSize(id);
+      u32 const g_w = fft.shape.width / nW, g_h = fft.shape.height / nH;
+      bool const only32 = !fft.NTT_GF61;                             // carryFused's staged types are GF31 and GF61
+      if (fft.FFT_FP64 + fft.FFT_FP32 + fft.NTT_GF31 + fft.NTT_GF61 > 1
+          && shuflLdsBytes(wmul, g_w, nW, configValue("SHUFL_BYTES_W", 8), configValue("LDSPAD_W", 1)) + u64(fft.shape.width) * wmul * (only32 ? 8 : 16) <= limit) {
+        config["CP_ASYNC_W"] = "1";
+        ok = true;
+      }
+      if (tail_single_wide && shuflLdsBytes(1, g_h, nH, configValue("SHUFL_BYTES_H", 8), configValue("LDSPAD_H", 1)) + u64(fft.shape.height) * 16 <= limit) {
+        config["CP_ASYNC_H"] = "1";
+        ok = true;
+      }
+    }
+    if (!ok && doLog) {
+      log("CP_ASYNC %s.  Changing to CP_ASYNC=0.\n", !why.empty() ? why.c_str() :
+          "has nothing to do for this FFT (it needs two or more number types or TAIL_KERNELS 0 or 1, and room in shared memory)");
+    }
+#endif
+  }
+  config.erase("CP_ASYNC");
+
+  // COOP_GRID:  the bottom half of a squaring in one kernel per number type.  Whether its grid can be resident is only known once the kernel
+  // is compiled, see Gpu::coopBlocks.
+  coop_grid = configValue("COOP_GRID", 0);
+  if (coop_grid > 2) {
+    log("Invalid COOP_GRID=%u, must be 0, 1 or 2\n", coop_grid);
+    throw "invalid COOP_GRID";
+  }
+#if CUDA_BACKEND
+  bool const coopDevice = cudaSupportsCooperativeLaunch(id) && (!graphs || cudaGraphsTakeCooperative());
+#else
+  bool const coopDevice = configValue("COOP_BLOCKS", 0);
+#endif
+  if (coop_grid) {
+    bool const oneType = fft.FFT_FP64 + fft.FFT_FP32 + fft.NTT_GF31 + fft.NTT_GF61 == 1;
+    const char* const why = !coopDevice ? "is not supported by this device (or by this CUDA toolkit together with GRAPHS=1)" :
+                            !in_place ? "needs an in place FFT" :
+                            tail_single_wide || !tail_single_kernel ? "needs TAIL_KERNELS=2" :
+                            configValue("LDSMUL_H", 1) > 1 ? "needs LDSMUL_H=1" :
+                            l2_striping ? "does not work with L2_STRIPING" :
+                            msplit ? "does not work with MSPLIT" :
+                            multi_q && !oneType ? "does not work with MULTI_Q (the queues' kernels would compete for the room that the fused kernel needs)" : nullptr;
+    if (why) {
+#if CUDA_BACKEND
+      if (doLog) { log("COOP_GRID %s.  Changing to COOP_GRID=0.\n", why); }
+#else
+      if (doLog && coopDevice) { log("COOP_GRID %s.  Changing to COOP_GRID=0.\n", why); }
+#endif
+      coop_grid = 0;
+    }
+  }
+
   // The register limits are applied per kernel (numRegisters), not as defines: as defines they would change every kernel's
   // compile options, and so its kernel cache entry, whenever one kernel's limit changed.
   // Nor can the radix keys be defines (a macro name cannot start with a digit); the .cl code sees NW and NH.
   // Keys that only the host reads (and deprecated keys that nothing reads) are not defines either, so that changing them does not
   // recompile the kernels.  PTX_VERSION stays: the CUDA build reads it back from the build options (see clwrap_cuda.cpp).
   initializer_list<string> const hostOnlyKeys = {"GRAPHS", "GRAPH_BATCH", "L1CUDA", "L2PERSIST", "L2PERSISTPCT", "SLEEP_WAIT",
-                                                 "SMEM_SPILL", "PM1_JACOBI", "CERT_GEC", "LL_JACOBI", "TUNE_EXP", "BIGLIT",
+                                                 "SMEM_SPILL", "COOP_GRID", "COOP_BLOCKS", "PM1_JACOBI", "CERT_GEC", "LL_JACOBI", "TUNE_EXP", "BIGLIT",
                                                  "NONTEMPORAL", "PRPPM1", "PRPPM1_B1", "PRPPM1_B2"};
   std::erase_if(config, [&](const auto& kv) {
     return Args::isRegisterKey(kv.first) || Args::isRadixKey(kv.first) || isInList(kv.first, hostOnlyKeys);
@@ -1196,6 +1267,9 @@ string Gpu::regKey(enum WHICH_KERNEL which_kernel) const {
   case MIDOUT:     return "REGMO" + fpName;
   case MIDOUT31:   return "REGMO31";
   case MIDOUT61:   return "REGMO61";
+  case COOP:       return "REGCG" + fpName;        // COOP_GRID's fused kernel:  fewer registers let more of its blocks be resident
+  case COOP31:     return "REGCG31";
+  case COOP61:     return "REGCG61";
   }
   return "";
 }
@@ -1317,7 +1391,7 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   copyQueue{*shared.context, args.profile, true},
       
   compiler{args, shared.context, clDefines(args, shared.context->deviceId(), fft, nW, nH, extraConf, E, logFftSize, tail_single_wide, tail_single_kernel, in_place, in_place64, in_place32, pad_size, wmul,
-                               multi_q, l2_striping, graphs, zero_q, msplit)},
+                               multi_q, l2_striping, graphs, zero_q, msplit, coop_grid)},
 
 #define K(name, ...) name(#name, &compiler, profile.make(#name), &queue, __VA_ARGS__)
 
@@ -1423,6 +1497,11 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   K(kfftMidOutGF61,        "fftmiddleout.cl", "fftMiddleOutGF61", hN / (BIG_H / SMALL_H) * MSPLIT_K, kernelDefines(K61) + numRegisters(MIDOUT61)),
   K(kfftWGF61,             "fftw.cl", "fftWGF61", hN / nW, kernelDefines(K61)),
 
+  // COOP_GRID.  coopBlocks sets the number of blocks
+  K(kcoopBottom,           "coop.cl", "coopBottom",     hN / (BIG_H / SMALL_H), kernelDefines(KFP) + numRegisters(COOP) + "-DCOOP_TYPE=1"),
+  K(kcoopBottomGF31,       "coop.cl", "coopBottomGF31", hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(COOP31) + "-DCOOP_TYPE=2"),
+  K(kcoopBottomGF61,       "coop.cl", "coopBottomGF61", hN / (BIG_H / SMALL_H), kernelDefines(K61) + numRegisters(COOP61) + "-DCOOP_TYPE=3"),
+
   K(kfftP,                 "fftp.cl", "fftP", hN / nW, kernelDefines(KALL)),
   K(kCarryA,               "carry.cl", "carry", hN / CARRY_LEN, kernelDefines(KALL)),
   K(kCarryAROE,            "carry.cl", "carry", hN / CARRY_LEN, kernelDefines(KALL) + "-DROE=1"),
@@ -1476,6 +1555,8 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   // FFT323161's 96-bit carries add a second plane of i32s (see csStore in carryfused.cl)
   BUF(bufCarry, (N / 2 + WIDTH) * (fft.shape.fft_type == FFT323161 ? 3 : 2) / 2),
   BUF(bufReady, (N / 2 + WIDTH) / 32), // Every wavefront (32 or 64 lanes) needs to signal "carry is ready"
+
+  BUF(bufGridSync, 2),
 
   BUF(bufSmallOut, 256),
   BUF(bufSumOut,     1),
@@ -1613,7 +1694,10 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
 
   kernIsEqual.setFixedArgs(2, bufTrue);
 
+  for (Kernel* k : {&kcoopBottom, &kcoopBottomGF31, &kcoopBottomGF61}) { k->setFixedArgs(1, bufGridSync, bufTrigM, bufTrigH); }
+
   bufReady.zero();
+  bufGridSync.zero();
   bufROE.zero();
   bufStatsCarry.zero();
   bufTrue.write({1});
@@ -1694,6 +1778,66 @@ void Gpu::endBottomHalf() {
   queue.incSquareCount();
 }
 
+// COOP_GRID:  how many blocks to launch the fused bottom half kernel of a number type with (see coop.cl), or 0 to use the separate kernels.
+// The blocks wait for each other, so all of them must be resident at once:  at most the blocks per SM, which depend on the compiled kernel's
+// registers and shared memory, times the SMs.
+// * COOP_GRID=1:  a block for every workgroup-sized unit of the pass that has the most, as the separate kernels have, or nothing.
+// * COOP_GRID=2:  if those do not fit, fewer blocks, each of which does several units of a pass, one after the other.
+u32 Gpu::coopBlocks(int cache_group) {
+  assert(coop_grid && cache_group >= 1 && cache_group <= 3);
+  int& grid = coopGrid[cache_group];
+  if (grid >= 0) { return u32(grid); }
+  grid = 0;
+
+  Kernel& k = cache_group == 1 ? kcoopBottom : cache_group == 2 ? kcoopBottomGF31 : kcoopBottomGF61;
+  const char* const typeName = cache_group == 1 ? (fft.FFT_FP64 ? "FP64" : "FP32") : cache_group == 2 ? "M31" : "M61";
+  u32 threads = 0;
+  auto failed = [&](const char* mes) { log("COOP_GRID: %s: %s.  Using the separate kernels.\n", typeName, mes); };
+  try {
+    threads = k.load();
+  } catch (const char* mes) {
+    if (!isBuildFailure(mes)) { throw; }
+    failed(mes);
+    return 0;
+  } catch (const std::exception& e) {
+    if (!isBuildFailure(e.what())) { throw; }
+    failed(e.what());
+    return 0;
+  }
+
+  u32 const limit = args.value("COOP_BLOCKS", 0);
+#if CUDA_BACKEND
+  u32 maxBlocks = cudaMaxCooperativeBlocks(k.handle());
+  if (limit) { maxBlocks = min(maxBlocks, limit); }
+#else
+  u32 const maxBlocks = limit;      // OpenCL cannot say.  Only 1 is safe:  nothing promises that several workgroups run at the same time.
+#endif
+
+  // The units of the middle passes, and of the tail
+  u32 const middle = fft.shape.middle;
+  u32 const midUnits = hN / middle / threads, tailUnits = hN / nH / threads;
+  u32 const units = max(midUnits, tailUnits);
+  if (units <= maxBlocks) {
+    grid = int(units);
+  } else if (coop_grid == 2) {
+    // The passes take as long as the block with the most units.  A thread handles MIDDLE values in a middle unit and NH in a tail unit.
+    u64 best = ~u64(0);
+    for (u32 n = 1; n <= maxBlocks; ++n) {
+      u64 const cost = 2 * u64(middle) * ((midUnits + n - 1) / n) + u64(nH) * ((tailUnits + n - 1) / n);
+      if (cost < best) { best = cost; grid = int(n); }
+    }
+  }
+
+  if (grid) {
+    log("COOP_GRID: %s: fftMiddleIn, tailSquare and fftMiddleOut in one kernel, %d blocks of %u threads (%u can be resident, the passes have %u and %u)\n",
+        typeName, grid, threads, maxBlocks, midUnits, tailUnits);
+  } else {
+    log("COOP_GRID: %s: %u blocks of %u threads needed, %u can be resident.  Using the separate kernels%s.\n", typeName, units, threads, maxBlocks,
+        maxBlocks ? " (COOP_GRID=2 shares the work among fewer blocks)" : "");
+  }
+  return u32(grid);
+}
+
 // Replay the recorded bottom half kernels in a cache friendly order.  We support several options here using multiple openCl command queues.
 void Gpu::replay() {
   // If there are no recorded kernels to replay, we're done
@@ -1712,9 +1856,21 @@ void Gpu::replay() {
       if (cache_group == 2 && !fft.NTT_GF31) continue;
       if (cache_group == 3 && !fft.NTT_GF61) continue;
 
-      // Iterate over the recorded kernels.  Execute each.
+      // Iterate over the recorded kernels.  Execute each.  With COOP_GRID, a squaring's fftMiddleIn, tailSquare and fftMiddleOut run as one kernel.
       int arg = 0;
-      for (auto kern : recorded_kernels) {
+      for (size_t i = 0; i < recorded_kernels.size(); ++i) {
+        auto const kern = recorded_kernels[i];
+        if (coop_grid && i + 2 < recorded_kernels.size() && kern == KMIDIN && recorded_kernels[i + 1] == KTAILSQUARE && recorded_kernels[i + 2] == KMIDOUT
+            && recorded_kernel_args[arg] == recorded_kernel_args[arg + 1] && recorded_kernel_args[arg] == recorded_kernel_args[arg + 2]) {
+          if (u32 const blocks = coopBlocks(cache_group)) {
+            Kernel& k = cache_group == 1 ? kcoopBottom : cache_group == 2 ? kcoopBottomGF31 : kcoopBottomGF61;
+            k.setKernelsToExecute(blocks);
+            k(*recorded_kernel_args[arg]);
+            i += 2;
+            arg += 3;
+            continue;
+          }
+        }
         replay_one(kern, cache_group, arg);
         arg = replay_next_arg(kern, arg);
       }
@@ -3321,6 +3477,11 @@ tuple<bool, u64, RoeInfo, RoeInfo> Gpu::measureROE(bool  /*quick*/) {
 void Gpu::prefetchPRPKernels() {
   kfftP.prefetch();
   if (!useLongCarry) { kCarryFused.prefetch(); }
+  if (coop_grid) {
+    if (fft.FFT_FP64 || fft.FFT_FP32) { kcoopBottom.prefetch(); }
+    if (fft.NTT_GF31) { kcoopBottomGF31.prefetch(); }
+    if (fft.NTT_GF61) { kcoopBottomGF61.prefetch(); }
+  }
   if (fft.FFT_FP64 || fft.FFT_FP32) { for (Kernel* k : {&kfftMidIn, &ktailSquare, &ktailMul, &kfftMidOut, &kfftW}) { k->prefetch(); } }
   if (fft.NTT_GF31) {
     for (Kernel* k : {&kfftMidInGF31, &ktailSquareGF31, &ktailMulGF31, &kfftMidOutGF31, &kfftWGF31}) { k->prefetch(); }

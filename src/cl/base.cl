@@ -525,6 +525,29 @@ ulong2 OVERLOAD U2(ulong a, ulong b) { return (ulong2) (a, b); }
 #define KERNEL_CAP(x) KERNEL(x)
 #endif
 
+// A kernel's local array.  coop.cl, which calls the in-place middle kernels and the double-wide tailSquare as functions of one fused
+// kernel, redefines this (a function cannot declare local memory) along with KERNEL_CAP and COOP_PARAMS, the parameters that such a
+// function has on top of the kernel's.
+#define KERNEL_LDS(type, name, n) local type name[n]
+#define COOP_PARAMS
+#define COOP_ARGS
+
+// -use CP_ASYNC=1:  Gpu.cpp passes CP_ASYNC_W=1 to stage lines in carryFused and CP_ASYNC_H=1 in tailSquare, where they apply (see stageLoad
+// in middle.cl).  CP_ASYNC_PTX:  the copies are cp.async (opencl_compat.cuh), otherwise plain loads and stores.
+#if !defined(CP_ASYNC_W) || !INPLACE
+#undef CP_ASYNC_W
+#define CP_ASYNC_W 0
+#endif
+#if !defined(CP_ASYNC_H) || !INPLACE
+#undef CP_ASYNC_H
+#define CP_ASYNC_H 0
+#endif
+#if CUDA_BACKEND && HAS_PTX >= 800
+#define CP_ASYNC_PTX 1
+#else
+#define CP_ASYNC_PTX 0
+#endif
+
 // ENABLE_RESTRICT=1 marks the trig and weight table pointers below as restrict.  That lets the compiler hoist their loads (on nVidia they become ld.global.nc),
 // which is sometimes faster but can cost many more registers.  Off by default.
 #ifndef ENABLE_RESTRICT
@@ -1127,6 +1150,21 @@ void subBarrier(const u32 numWG, const u32 WG) {
                    : : "r"(grp), "n"(WG) : "memory");
   }
 #endif
+}
+#endif
+
+#if CP_ASYNC_W || CP_ASYNC_H
+// Close the group of copies started by stageLoad, and wait for all of them
+void stageCommit(void) {
+#if CP_ASYNC_PTX
+  cp_async_commit();
+#endif
+}
+void stageWait(void) {
+#if CP_ASYNC_PTX
+  cp_async_wait(0);
+#endif
+  barrier(CLK_LOCAL_MEM_FENCE);
 }
 #endif
 

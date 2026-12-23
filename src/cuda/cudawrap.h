@@ -39,17 +39,21 @@ std::string getDriverVersion();
 float getGpuRamGB(CUdevice dev);
 u64 getFreeMem(CUdevice dev);
 std::string getShortInfo(CUdevice dev);
+// Whether the device can launch cooperative kernels (all blocks resident at once, so that they can wait for each other)
+bool supportsCooperativeLaunch(CUdevice dev);
 
 // ---- Context ----
 class CudaContext {
   CUcontext ctx{};
   CUdevice device{};
+  bool cooperative{};     // Queried once, when the context is made
 public:
   explicit CudaContext(CUdevice dev);
   ~CudaContext();
 
   [[nodiscard]] CUcontext get() const { return ctx; }
   [[nodiscard]] CUdevice getDevice() const { return device; }
+  [[nodiscard]] bool canLaunchCooperative() const { return cooperative; }
   void makeCurrent();
 };
 
@@ -142,6 +146,15 @@ public:
     : func(f), name(std::move(name)), blockSize(blockSize) {}
 
   void launch(CUstream stream, u32 gridSize, void** args, u32 sharedMem = 0);
+
+  // Cooperative launches, for kernels that use grid_sync() (opencl_compat.cuh).
+  // The most blocks that can be resident at once on the current context's device:  blocks per SM times SMs.  0 if the device has no
+  // cooperative launch, or if not even one block fits.
+  [[nodiscard]] u32 maxCooperativeBlocks(u32 sharedMem = 0) const;
+  [[nodiscard]] bool fitsCooperative(u32 gridSize, u32 sharedMem = 0) const { return gridSize && gridSize <= maxCooperativeBlocks(sharedMem); }
+  // The caller must have checked fitsCooperative:  the driver refuses a larger grid with CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE, which
+  // this returns like any other error.  In a stream that is being captured this adds a graph node with the cooperative attribute set.
+  [[nodiscard]] CUresult launchCooperative(CUstream stream, u32 gridSize, void** args, u32 sharedMem = 0) const;
 
   [[nodiscard]] CUfunction get() const { return func; }
   [[nodiscard]] const std::string& getName() const { return name; }

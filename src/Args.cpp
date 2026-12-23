@@ -130,15 +130,17 @@ std::optional<u64> Args::parseExponent(const string& s) {
 }
 
 std::optional<std::set<string>> Args::retuneKeys(const string& val) {
-  std::set<string> const shortKeys{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "MULTI_Q", "REGS", "WMUL", "L2PERSIST"};
+  std::set<string> const shortKeys{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "MULTI_Q", "REGS", "WMUL", "L2PERSIST", "CP_ASYNC"};
   if (val.empty() || val == "short") { return shortKeys; }
   if (val == "long") {
     std::set<string> keys = shortKeys;
     keys.insert("TAIL_KERNELS");
     keys.insert("LDSSWIZ");
+    keys.insert("COOP_GRID");
     return keys;
   }
-  std::set<string> const known{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "LDSSWIZ", "MULTI_Q", "REGS", "WMUL", "TAIL_KERNELS", "L2PERSIST"};
+  std::set<string> const known{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "LDSSWIZ", "MULTI_Q", "REGS", "WMUL", "TAIL_KERNELS", "L2PERSIST",
+                                   "CP_ASYNC", "COOP_GRID"};
   std::set<string> keys;
   for (const string& k : split(val, '+')) {
     if (!known.contains(k)) { return {}; }
@@ -176,7 +178,7 @@ static void checkTuneOptions(const string& options) {
     if (pos != string::npos && key == "regs") {
       if (!Args::retuneKeys(s.substr(pos + 1))) {
         log("-tune regs expects short, long or settings joined by '+' from INPLACE, NTT_WEIGHT_TABLE, TILE64, TILE32, LDSSWIZ, MULTI_Q, REGS, WMUL,"
-            " TAIL_KERNELS and L2PERSIST (found '%s')\n", s.substr(pos + 1).c_str());
+            " TAIL_KERNELS, L2PERSIST, CP_ASYNC and COOP_GRID (found '%s')\n", s.substr(pos + 1).c_str());
         throw "-tune option value";
       }
       continue;
@@ -573,6 +575,26 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      threads per line, no variant 0) instead of radix 4.
                      Faster on Radeon VII, and for FP64 on TitanV; slower for
                      NTTs on TitanV.
+  -use CP_ASYNC=1  : (CUDA, sm_80 and up, in-place) copy the next line from
+                     global to shared memory (cp.async) while computing the
+                     current one.  Only where a workgroup handles two or more
+                     lines in turn: carryFused of the FFTs with more than one
+                     number type, and tailSquare with TAIL_KERNELS=0 or 1.
+                     Takes more shared memory.  Default 0; -tune tries it for
+                     each tune.txt entry.
+  -use COOP_GRID=<val>
+                     (CUDA, in-place, TAIL_KERNELS=2) run fftMiddleIn,
+                     tailSquare and fftMiddleOut as one cooperative kernel,
+                     for FFTs that fit in the L2 cache:
+                     0 = separate kernels (default)
+                     1 = one kernel if all its workgroups fit on the GPU at
+                         once, else separate kernels
+                     2 = one kernel of as many workgroups as fit, each doing
+                         the work of several
+                     The log says which was chosen and why.  -tune regs=long
+                     or regs=COOP_GRID tries it for each tune.txt entry.  The
+                     kernel's register limits are REGCG64, REGCG32, REGCG31
+                     and REGCG61.
 
   -use DEBUG       : enable asserts in OpenCL kernels (slow, developers)
   -use STATS=<val> : enable carry statistics collection & logging (developers),
@@ -641,13 +663,15 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      either is given): INPLACE, the weight table and in-place
                      tile sizes, MULTI_Q (FFTs with more than one number type;
                      2 for FP32+M31+M61 where 1 beats 0) and (CUDA) L2
-                     persistence, the register limits and WMUL.
+                     persistence, the register limits, WMUL and CP_ASYNC.
                      -tune does this for the FFTs it adds.  Rerun it after a
                      new CUDA driver/toolkit or PRPLL version.  The settings
                      are added to each tune.txt line, e.g. REGxxxx=<val>.
-  regs=long        : Like regs, and also TAIL_KERNELS and LDSSWIZ (where LDS
-                     padding does not fit).  Takes longer.  regs=short is the
-                     same as regs.
+  regs=long        : Like regs, and also TAIL_KERNELS, LDSSWIZ (where LDS
+                     padding does not fit) and (CUDA) COOP_GRID (FFTs that fit
+                     in the L2 cache).  Takes longer.  regs=short is the same
+                     as regs.  Single settings can be named, joined by '+',
+                     e.g. regs=CP_ASYNC+COOP_GRID.
   variants         : Time all the other variants of FFT shapes already in
                      tune.txt.  Only FFTs with an FP64 part (FP64 and FP64+M31)
                      have variants.  More accurate variants extend an entry's

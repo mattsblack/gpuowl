@@ -154,6 +154,18 @@ void waitLinesRead(P(u32) ready) {
   csAcquireFence();   // the last group's writes of the lines come after group 0's reads
 }
 
+// -use CP_ASYNC=1, the FFTs with more than one number type:  load the next type's line into local memory while computing fft_WIDTH1 of the
+// current type's.  The FFTs with one type have nothing to overlap:  a thread reads only one line.
+#if CP_ASYNC_W
+#define STAGE_LOCAL(type, name) local type name[WIDTH * WMUL]
+#define START_LINE(in, stage) stageCarryFusedLines(in, stage, gr, me, line, lowMe)
+#define FINISH_LINE(in, stage, u) unstageCarryFusedLines(stage, u, me)
+#else
+#define STAGE_LOCAL(type, name)
+#define START_LINE(in, stage)
+#define FINISH_LINE(in, stage, u) readCarryFusedLines(in, u, gr, me, line, lowMe)
+#endif
+
 // The last WMUL workgroup's carries have been written to global memory.  Now we shuffle WMUL-1 workgroups carries up using local memory.
 void OVERLOAD shufl_carries_up(local void *lds2, i64 *carry, u32 me, u32 lowMe) {
   // If WMUL is one, there is no shuffling of carries
@@ -1287,6 +1299,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
                               ConstBigTab CONST_THREAD_WEIGHTS, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
   local T2 lds[LDS_BYTES(WMUL) / sizeof(T2)];
   local GF31 *lds31 = (local GF31 *) lds;
+  STAGE_LOCAL(GF31, stage);
   LDSinit(lds, WMUL);
 
   T2 u[NW];
@@ -1319,9 +1332,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF31
 
   readCarryFusedLines(in, u, gr, me, line, lowMe);
+  START_LINE(in31, stage);
   fft_WIDTH1(lds + zerohack, u, smallTrig + zerohack, WMUL, lowMe);
 
-  readCarryFusedLines(in31, u31, gr, me, line, lowMe);
+  FINISH_LINE(in31, stage, u31);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
@@ -1598,6 +1612,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
                               ConstBigTabFP32 CONST_THREAD_WEIGHTS, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   local F2 ldsF2[LDS_BYTES(WMUL) / sizeof(F2)];
   local GF31 *lds31 = (local GF31 *) ldsF2;
+  STAGE_LOCAL(GF31, stage);
   LDSinit(ldsF2, WMUL);
 
   F2 uF2[NW];
@@ -1633,9 +1648,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF31
 
   readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
+  START_LINE(in31, stage);
   fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
 
-  readCarryFusedLines(in31, u31, gr, me, line, lowMe);
+  FINISH_LINE(in31, stage, u31);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
@@ -1924,6 +1940,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
                               ConstBigTabFP32 CONST_THREAD_WEIGHTS, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   local GF61 lds61[LDS_BYTES(WMUL) / sizeof(GF61)];
   local F2 *ldsF2 = (local F2 *) lds61;
+  STAGE_LOCAL(GF61, stage);
   LDSinit(lds61, WMUL);
 
   F2 uF2[NW];
@@ -1959,9 +1976,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
 
   readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
+  START_LINE(in61, stage);
   fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
 
-  readCarryFusedLines(in61, u61, gr, me, line, lowMe);
+  FINISH_LINE(in61, stage, u61);
   fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
@@ -2253,6 +2271,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
                                   NttWtTab nttWeights) {
   local GF61 lds61[LDS_BYTES(WMUL) / sizeof(GF61)];
   local GF31 *lds31 = (local GF31 *) lds61;
+  STAGE_LOCAL(GF61, stage);
   LDSinit(lds61, WMUL);
 
   GF31 u31[NW];
@@ -2288,9 +2307,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
 
   readCarryFusedLines(in31, u31, gr, me, line, lowMe);
+  START_LINE(in61, stage);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
 
-  readCarryFusedLines(in61, u61, gr, me, line, lowMe);
+  FINISH_LINE(in61, stage, u61);
   fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
@@ -2547,6 +2567,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
   local GF61 lds61[LDS_BYTES(WMUL) / sizeof(GF61)];
   local F2 *ldsF2 = (local F2 *) lds61;
   local GF31 *lds31 = (local GF31 *) lds61;
+  STAGE_LOCAL(GF61, stage);
   LDSinit(lds61, WMUL);
 
   F2 uF2[NW];
@@ -2586,12 +2607,14 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
 
   readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
+  START_LINE(in31, (local GF31 *) stage);
   fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
 
-  readCarryFusedLines(in31, u31, gr, me, line, lowMe);
+  FINISH_LINE(in31, (local GF31 *) stage, u31);
+  START_LINE(in61, stage);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
 
-  readCarryFusedLines(in61, u61, gr, me, line, lowMe);
+  FINISH_LINE(in61, stage, u61);
   fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];

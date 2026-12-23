@@ -1967,9 +1967,10 @@ void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<stri
   // is tuned only in the CUDA build
 #ifdef CUDA_BACKEND
   if (sm.maxPersistingL2 <= 0) { retune.erase("L2PERSIST"); }
+  if (getNvidiaComputeCapability(shared.context->deviceId()) < 800) { retune.erase("CP_ASYNC"); }
+  if (!cudaSupportsCooperativeLaunch(shared.context->deviceId()) || (!cudaGraphsTakeCooperative() && shared.args->value("GRAPHS", 1))) { retune.erase("COOP_GRID"); }
 #else
-  retune.erase("L2PERSIST");
-  retune.erase("WMUL");
+  for (const char* k : {"L2PERSIST", "WMUL", "CP_ASYNC", "COOP_GRID"}) { retune.erase(k); }
 #endif
   if (retune.empty()) {
     log("-tune regs: none of the selected settings are tuned on this GPU\n");
@@ -2172,7 +2173,8 @@ string regValueName(int v, bool amd) {
 // threads per block), and LDSSWIZ_W/H (regs=long, and only where the device's local-memory limit drops LDSPAD), each timed with the compiler's default
 // registers.  Then MULTI_Q with (CUDA) L2PERSIST, also with the default
 // registers if they are tuned next.  Then the register limits with WMUL and TAIL_KERNELS (regTuneEntry), also when one of the first
-// changed: the line's limits were tuned for the old kernels.  A setting not selected keeps its value on the line.  A setting is written to the line only where it differs from
+// changed: the line's limits were tuned for the old kernels.  Last (CUDA) CP_ASYNC and COOP_GRID, which depend on TAIL_KERNELS, WMUL and
+// MULTI_Q; everything before them is timed without the line's.  A setting not selected keeps its value on the line.  A setting is written to the line only where it differs from
 // what the FFT gets without it (config.txt or the default), so that a later change of the default reaches the line.
 TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) {
   Args* args = shared.args;
@@ -2181,6 +2183,12 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   u64 const exponent = primes.prevPrime(e.fft.maxExp());      // timeConfig measures at TUNE_EXP, if given
   string const spec = e.fft.spec();
   TuneEntry out = e;
+  // Timed last (below), so taken off the line until then.  COOP_GRID=1 or 2 also replaces the kernels whose register limits are tuned before.
+  vector<KeyVal> last;
+  for (const char* k : {"CP_ASYNC", "COOP_GRID"}) {
+    if (!retune.contains(k)) { continue; }
+    std::erase_if(out.uses, [&](const KeyVal& kv) { if (kv.first == k) { last.push_back(kv); } return kv.first == k; });
+  }
 
   auto lineValue = [&](const string& key) -> optional<int> {
     for (const KeyVal& kv : out.uses) { if (kv.first == key) { return atoi(kv.second.c_str()); } }
@@ -2221,7 +2229,7 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   };
 
   log("\n");
-  TuneEntry const original = e;
+  TuneEntry const original = out;
   int const defaultInPlace = isNvidiaGpu(shared.context->deviceId()) ? 1 : 0;     // as clDefines
   search("INPLACE", defaultInPlace, inplaceOnly ? vector{1, 2, 3} : vector{0, 1, 2, 3});
   bool const inPlace = lineValue("INPLACE").value_or(args->value("INPLACE", defaultInPlace)) != 0;
@@ -2391,6 +2399,39 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   } else if (regs) {
     out = regTuneEntry(out, quick, sm);
   }
+
+#ifdef CUDA_BACKEND
+  // CP_ASYNC and COOP_GRID, with the line's other settings as they now are.  Off unless clearly faster.
+  auto searchLast = [&](const string& key, int value) {
+    int const without = args->value(key, 0);
+    vector<KeyVal> const uses = usesBut(key);
+    double const off = timeConfig(exponent, shared, e.fft, {{key, "0"}}, quick, nullptr, uses);
+    double const on = timeConfig(exponent, shared, e.fft, {{key, to_string(value)}}, quick, nullptr, uses);
+    bool const wins = on < 0.997 * off;
+    bool const ran = std::isfinite(wins ? on : off);
+    log("%-18s %s 0: %.1f, %d: %.1f us/iter: %s\n", spec.c_str(), key.c_str(), off, value, on,
+        ran ? (key + "=" + to_string(wins ? value : 0)).c_str() : "unchanged, neither ran");
+    if (!ran) { return; }
+    std::erase_if(last, [&](const KeyVal& kv) { return kv.first == key; });
+    setOnLine(key, wins ? value : 0, without);
+    out.cost = wins ? on : off;
+  };
+  {
+    // What the two need (see clDefines).  Elsewhere they do nothing, and timing them would only pick noise.
+    auto const value = [&](const char* key, int builtIn) { return lineValue(key).value_or(args->value(key, builtIn)); };
+    bool const isInPlace = value("INPLACE", defaultInPlace) != 0;
+    int const tailKernels = value("TAIL_KERNELS", 2);
+    bool const multiPart = e.fft.FFT_FP64 + e.fft.FFT_FP32 + e.fft.NTT_GF31 + e.fft.NTT_GF61 > 1;
+    if (retune.contains("CP_ASYNC") && isInPlace && (multiPart || tailKernels % 10 < 2)) { searchLast("CP_ASYNC", 1); }
+    // COOP_GRID is meant for FFTs in the L2 cache, which holds one number type's data at a time.  2 rather than 1:  the two are the same when
+    // a block per workgroup can be resident, and when it can't 1 is the same as 0.
+    u64 const typeBytes = u64(e.fft.size()) * (e.fft.FFT_FP64 || e.fft.NTT_GF61 ? 8 : 4), l2Size = getL2CacheSize(shared.context->deviceId());
+    if (retune.contains("COOP_GRID") && isInPlace && tailKernels == 2 && !(multiPart && value("MULTI_Q", 0)) && !value("L2_STRIPING", 0) && !value("MSPLIT", 0)
+        && (!l2Size || typeBytes <= l2Size)) { searchLast("COOP_GRID", 2); }
+  }
+#endif
+  // Those not timed stay as they were
+  out.uses.insert(out.uses.end(), last.begin(), last.end());
 
   return out;
 }

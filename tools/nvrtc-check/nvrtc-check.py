@@ -13,8 +13,8 @@ Exit status 1 if any kernel fails to compile (the NVRTC diagnostics are printed,
 
 The runs are a small set of FFTs, taken from the list prpll prints (-h), that together cover every FFT type, width, middle and
 height, every variant digit, INPLACE=0/1/2, both carry widths and the TAIL_KERNELS settings, for each number type (FP64, FP32,
-GF31, GF61) a type contains.  Those are PRP runs; for every FFT type there is also a small LL test and a proof verification, which
-load the kernels the PRP loop does not (carry and carryFused for LL, tailMul with MUL_LOW, the *Zero and Hin kernels).
+GF31, GF61) a type contains, and a few with CP_ASYNC and COOP_GRID.
+Those are PRP runs; for every FFT type there is also a small LL test and a proof verification, which load the kernels the PRP loop does not (carry and carryFused for LL, tailMul with MUL_LOW, the *Zero and Hin kernels).
 
 prpll must be able to load a libcuda.so.1 (the CUDA toolkit's driver stub is enough): the real NVRTC loads one itself and has to
 find the driver's, not the fake, so the fake is LD_PRELOADed over prpll's own calls instead of replacing the library.
@@ -42,7 +42,7 @@ def run(prpll, args, env=None, **kw):
     return p.stdout + p.stderr, p.returncode
 
 def plan(prpll, env):
-    """[(mode, spec, INPLACE, TAIL_KERNELS, exponent)]: the LL and verify runs, and a greedy cover of the PRP features"""
+    """[(mode, spec, INPLACE, TAIL_KERNELS, exponent[, more -use options])]: the LL and verify runs, and a greedy cover of the PRP features"""
     out, _ = run(prpll, ["-h"], env)
     specs = set()
     in_row = False
@@ -91,10 +91,22 @@ def plan(prpll, env):
         best = max(items, key=lambda i: (len(i[2] & want) / (1 + i[0] / MAX_N), -i[0]))
         chosen.append(best[1])
         want -= best[2]
+    # The optional kernels of every FFT type:  cp.async staging (carryFused of the types with several number types, the single-wide
+    # tails) and the fused bottom half, which has code of its own only for the workgroup sizes: a small and a large height, and an odd
+    # (PFA for the NTTs) middle
+    for typ in PARTS:
+        ours = [s for s in shapes if s[0] == typ and s[5] <= MAX_N]
+        for want_h, odd in (("256", False), ("1K", False), ("512", True)):
+            fits = [s for s in ours if s[3] == want_h and (int(s[2]) % 2 == 1) == odd]
+            if not fits: continue
+            _, w, mid, h, var, _, maxexp = min(fits, key=lambda s: s[5])
+            spec = f"{typ}:{w}:{mid}:{h}:{var}" if typ else f"{w}:{mid}:{h}:{var}"
+            chosen.append(("prp", spec, 1, 0, int(maxexp * 0.9), "CP_ASYNC=1"))
+            chosen.append(("prp", spec, 1, None, int(maxexp * 0.9), "COOP_GRID=2"))
     return chosen
 
-def command(mode, spec, ip, tk, exp):
-    use = f"INPLACE={ip}" + (f",TAIL_KERNELS={tk}" if tk is not None else "")
+def command(mode, spec, ip, tk, exp, more=""):
+    use = f"INPLACE={ip}" + (f",TAIL_KERNELS={tk}" if tk is not None else "") + (f",{more}" if more else "")
     what = {"prp": ["-prp", str(exp), "-proof", "0"], "ll": ["-ll", str(exp)], "verify": ["-verify", PROOF]}[mode]
     # The kernels are all built by the first few iterations.  The fake GPU computes nothing, so what the run reports means nothing
     return ["-v", "1", "-device", "0", "-fft", spec, "-iters", "1000", "-log", "1000", "-use", use] + what
@@ -107,6 +119,7 @@ def check(prpll, env, tmp, item):
         log, rc = "timeout", 1
     shutil.rmtree(d, ignore_errors=True)
     # "Loaded" (-v 1) says kernels were built; rc < 0 is a crash.  A run that ends in an error of its own is fine: the fake GPU computes nothing
+    # COOP_GRID falls back to the separate kernels when its kernel does not compile, which "Can't compile" also catches
     return rc >= 0 and "NVRTC COMPILE FAILED" not in log and "Can't compile" not in log and "Loaded" in log, log
 
 def errors(log):

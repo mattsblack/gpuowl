@@ -826,6 +826,68 @@ void OVERLOAD readTailFusedLine(CP(T2_GF61) in, T2_GF61 *u, u32 line, u32 me) {
   for (i32 i = 0; i < NH; ++i) { u[i] = FFTLOAD(&in[SWIZ(width % TILE64, (i * SMALL_HEIGHT / NH + me) / TILE64) * TILE64]); }
 }
 
+#if CP_ASYNC_W || CP_ASYNC_H
+//****************************************************************************************
+// -use CP_ASYNC=1:  load a line into local memory while the thread computes on another one
+//****************************************************************************************
+
+// Each thread stages only the values it will use itself, in slots of its own.  On nVidia sm_80 and up in the CUDA build the copies are
+// cp.async, which go from the L2 cache to local memory without passing through registers.  Elsewhere they are ordinary loads and stores,
+// which gain nothing and are there to test the kernels.
+void OVERLOAD stageLoad(local T2_GF61 *to, CP(T2_GF61) from) {
+#if CP_ASYNC_PTX
+  cp_async_16(to, from);
+#else
+  *to = FFTLOAD(from);
+#endif
+}
+#endif
+
+#if CP_ASYNC_W
+// Start the load that readCarryFusedLines would do.  stage has WIDTH * WMUL values.
+void OVERLOAD stageCarryFusedLines(CP(T2_GF61) in, local T2_GF61 *stage, u32 gr, u32 me, u32 line, u32 lowMe) {
+  if (INPLACE64 == 3 && TILE64 % WMUL == 0) {
+    u32 line0 = gr * WMUL;
+    if (line0 >= BIG_HEIGHT) line0 -= BIG_HEIGHT;
+    in += line0 / SMALL_HEIGHT * SIZEM + line0 % TILE64 * SIZEBLK + line0 % SMALL_HEIGHT / TILE64 * TILE64;
+    in += me / G_W * SIZEBLK + me % G_W / TILE64 * SIZEW + me % G_W % TILE64;
+  } else {
+    u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
+    line = line % SMALL_HEIGHT;           // Multiples of one
+    in += (lowMe / TILE64 * SIZEW) + (middle * SIZEM) + (line % TILE64 * SIZEBLK) + SWIZ(line % TILE64, line / TILE64) * TILE64 + (lowMe % TILE64);
+  }
+  for (u32 i = 0; i < NW; ++i) { stageLoad(&stage[i * (G_W * WMUL) + me], &in[i * G_W / TILE64 * SIZEW]); }
+  stageCommit();
+}
+
+// Wait for the staged line and fetch it
+void OVERLOAD unstageCarryFusedLines(local T2_GF61 *stage, T2_GF61 *u, u32 me) {
+  stageWait();
+  for (u32 i = 0; i < NW; ++i) { u[i] = stage[i * (G_W * WMUL) + me]; }
+}
+#endif
+
+#if CP_ASYNC_H
+// Start the load that readTailFusedLine would do.  stage has SMALL_HEIGHT values.
+void OVERLOAD stageTailFusedLine(CP(T2_GF61) in, local T2_GF61 *stage, u32 line, u32 me) {
+  if (INPLACE64 == 3) {
+    in += TAIL_LINE_START(line) + me;
+    for (u32 i = 0; i < NH; ++i) { stageLoad(&stage[i * G_H + me], &in[i * (SMALL_HEIGHT / NH)]); }
+  } else {
+    u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
+    u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
+    in += (width / TILE64 * SIZEW) + (middle * SIZEM) + (width % TILE64 * SIZEBLK) + (me % TILE64);
+    for (u32 i = 0; i < NH; ++i) { stageLoad(&stage[i * G_H + me], &in[SWIZ(width % TILE64, (i * SMALL_HEIGHT / NH + me) / TILE64) * TILE64]); }
+  }
+  stageCommit();
+}
+
+void OVERLOAD unstageTailFusedLine(local T2_GF61 *stage, T2_GF61 *v, u32 me) {
+  stageWait();
+  for (u32 i = 0; i < NH; ++i) { v[i] = stage[i * G_H + me]; }
+}
+#endif
+
 void OVERLOAD writeTailFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) {
   if (INPLACE64 == 3) {
     out += TAIL_LINE_START(line) + me;
@@ -994,6 +1056,68 @@ void OVERLOAD readTailFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
   in += (width / TILE32 * SIZEW32) + (middle * SIZEM32) + (width % TILE32 * SIZEBLK32) + (me % TILE32);
   for (i32 i = 0; i < NH; ++i) { u[i] = FFTLOAD(&in[SWIZ32(width % TILE32, (i * SMALL_HEIGHT / NH + me) / TILE32) * TILE32]); }
 }
+
+#if CP_ASYNC_W || CP_ASYNC_H
+//****************************************************************************************
+// -use CP_ASYNC=1:  load a line into local memory while the thread computes on another one
+//****************************************************************************************
+
+// Each thread stages only the values it will use itself, in slots of its own.  On nVidia sm_80 and up in the CUDA build the copies are
+// cp.async, which go from the L2 cache to local memory without passing through registers.  Elsewhere they are ordinary loads and stores,
+// which gain nothing and are there to test the kernels.
+void OVERLOAD stageLoad(local F2_GF31 *to, CP(F2_GF31) from) {
+#if CP_ASYNC_PTX
+  cp_async_8(to, from);
+#else
+  *to = FFTLOAD(from);
+#endif
+}
+#endif
+
+#if CP_ASYNC_W
+// Start the load that readCarryFusedLines would do.  stage has WIDTH * WMUL values.
+void OVERLOAD stageCarryFusedLines(CP(F2_GF31) in, local F2_GF31 *stage, u32 gr, u32 me, u32 line, u32 lowMe) {
+  if (INPLACE32 == 3 && TILE32 % WMUL == 0) {
+    u32 line0 = gr * WMUL;
+    if (line0 >= BIG_HEIGHT) line0 -= BIG_HEIGHT;
+    in += line0 / SMALL_HEIGHT * SIZEM32 + line0 % TILE32 * SIZEBLK32 + line0 % SMALL_HEIGHT / TILE32 * TILE32;
+    in += me / G_W * SIZEBLK32 + me % G_W / TILE32 * SIZEW32 + me % G_W % TILE32;
+  } else {
+    u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
+    line = line % SMALL_HEIGHT;           // Multiples of one
+    in += (lowMe / TILE32 * SIZEW32) + (middle * SIZEM32) + (line % TILE32 * SIZEBLK32) + SWIZ32(line % TILE32, line / TILE32) * TILE32 + (lowMe % TILE32);
+  }
+  for (u32 i = 0; i < NW; ++i) { stageLoad(&stage[i * (G_W * WMUL) + me], &in[i * G_W / TILE32 * SIZEW32]); }
+  stageCommit();
+}
+
+// Wait for the staged line and fetch it
+void OVERLOAD unstageCarryFusedLines(local F2_GF31 *stage, F2_GF31 *u, u32 me) {
+  stageWait();
+  for (u32 i = 0; i < NW; ++i) { u[i] = stage[i * (G_W * WMUL) + me]; }
+}
+#endif
+
+#if CP_ASYNC_H
+// Start the load that readTailFusedLine would do.  stage has SMALL_HEIGHT values.
+void OVERLOAD stageTailFusedLine(CP(F2_GF31) in, local F2_GF31 *stage, u32 line, u32 me) {
+  if (INPLACE32 == 3) {
+    in += TAIL_LINE_START32(line) + me;
+    for (u32 i = 0; i < NH; ++i) { stageLoad(&stage[i * G_H + me], &in[i * (SMALL_HEIGHT / NH)]); }
+  } else {
+    u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
+    u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
+    in += (width / TILE32 * SIZEW32) + (middle * SIZEM32) + (width % TILE32 * SIZEBLK32) + (me % TILE32);
+    for (u32 i = 0; i < NH; ++i) { stageLoad(&stage[i * G_H + me], &in[SWIZ32(width % TILE32, (i * SMALL_HEIGHT / NH + me) / TILE32) * TILE32]); }
+  }
+  stageCommit();
+}
+
+void OVERLOAD unstageTailFusedLine(local F2_GF31 *stage, F2_GF31 *v, u32 me) {
+  stageWait();
+  for (u32 i = 0; i < NH; ++i) { v[i] = stage[i * G_H + me]; }
+}
+#endif
 
 void OVERLOAD writeTailFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) {
   if (INPLACE32 == 3) {

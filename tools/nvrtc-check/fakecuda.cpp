@@ -59,6 +59,7 @@ CUresult cuDeviceGetAttribute(int* v, int attr, CUdevice) {
     case 76:  *v = fakeCC() % 10; break;              // COMPUTE_CAPABILITY_MINOR
     case 81:  *v = 102400; break;                     // MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
     case 82:  *v = 65536; break;                      // MAX_REGISTERS_PER_MULTIPROCESSOR
+    case 95:  *v = 1; break;                          // COOPERATIVE_LAUNCH
     case 106: *v = 16; break;                         // MAX_BLOCKS_PER_MULTIPROCESSOR
     case 108: *v = 0; break;                          // MAX_PERSISTING_L2_CACHE_SIZE
     case 109: *v = 0; break;                          // MAX_ACCESS_POLICY_WINDOW_SIZE
@@ -81,16 +82,29 @@ CUresult cuCtxGetDevice(CUdevice* d) { *d = 0; return 0; }
 CUresult cuCtxSetLimit(int, size_t) { return 0; }
 CUresult cuCtxSetCacheConfig(int) { return 0; }
 
+// The cooperative kernel launched last since the capture began, if any:  the one node a captured graph is said to have
+static thread_local void* capturedCoop = nullptr;
+
 CUresult cuStreamCreate(void** s, unsigned) { *s = newHandle(); return 0; }
 CUresult cuStreamDestroy_v2(void*) { return 0; }
 CUresult cuStreamSynchronize(void*) { return 0; }
 CUresult cuStreamWaitEvent(void*, void*, unsigned) { return 0; }
 CUresult cuStreamSetAttribute(void*, int, const void*) { return 0; }
-CUresult cuStreamBeginCapture_v2(void*, int) { return 0; }
+CUresult cuStreamBeginCapture_v2(void*, int) { capturedCoop = nullptr; return 0; }
 CUresult cuStreamEndCapture(void*, void** g) { *g = newHandle(); return 0; }
 CUresult cuGraphInstantiateWithFlags(void** e, void*, unsigned long long) { *e = newHandle(); return 0; }
 CUresult cuGraphInstantiate_v2(void** e, void*, void*, char*, size_t) { *e = newHandle(); return 0; }
 CUresult cuGraphLaunch(void*, void*) { return 0; }
+CUresult cuGraphGetNodes(void*, void** nodes, size_t* n) {
+  if (nodes && capturedCoop) { nodes[0] = capturedCoop; }
+  *n = capturedCoop ? 1 : 0;
+  return 0;
+}
+CUresult cuGraphNodeGetType(void*, int* type) { *type = 0; return 0; }                                    // CU_GRAPH_NODE_TYPE_KERNEL
+CUresult cuGraphKernelNodeGetParams(void* node, void** params) { *params = node; return 0; }              // The first member is the function
+CUresult cuGraphKernelNodeGetParams_v2(void* node, void** params) { *params = node; return 0; }
+CUresult cuGraphKernelNodeGetAttribute(void*, int, int* v) { *v = 1; return 0; }
+CUresult cuGraphKernelNodeSetAttribute(void*, int, const int*) { return 0; }
 CUresult cuGraphDestroy(void*) { return 0; }
 CUresult cuGraphExecDestroy(void*) { return 0; }
 CUresult cuEventCreate(void** e, unsigned) { *e = newHandle(); return 0; }
@@ -117,6 +131,16 @@ CUresult cuFuncGetAttribute(int* v, int attr, void*) {
 
 CUresult cuLaunchKernel(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void*, void**, void**) { return 0; }
 CUresult cuLaunchKernelEx(const void*, void*, void**, void**) { return 0; }
+
+// Room for 1024 threads per SM (64 registers each).  A cooperative launch of more blocks than fit is refused, as by the driver.
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int* n, void*, int blockSize, size_t) { *n = 1024 / blockSize; return 0; }
+CUresult cuLaunchCooperativeKernel(void* f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned, void*, void**) {
+  int sms = 0;
+  cuDeviceGetAttribute(&sms, 16, 0);
+  if (gx * gy * gz > 1024 / (bx * by * bz) * sms) { return 720; }                                         // CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE
+  capturedCoop = f;
+  return 0;
+}
 
 // Memory is not backed.  Reads are made to look sane enough to get a run past its checks and on to the kernels after them: a PRP
 // resumed at iteration 0 reads back the residue 3 (FAKECUDA_RES, 4 for an LL test) from the first word of the 256-word output

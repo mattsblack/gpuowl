@@ -19,7 +19,10 @@
 // We wrap CUDA handles in structs so they're pointer-like opaque types.
 
 // cl_device_id wraps CUdevice (int)
-struct _cl_device_id { CUdevice dev; };
+struct _cl_device_id {
+  CUdevice dev;
+  bool cooperative{false};  // CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, queried when the devices are enumerated
+};
 using cl_device_id = _cl_device_id*;
 
 // cl_context wraps CUcontext
@@ -65,6 +68,7 @@ struct _cl_kernel {
   std::string name;
   CUmodule parentModule{};  // Keep reference so module isn't unloaded
   bool pdl{false};          // Its PTX waits on the predecessor (griddepcontrol.wait): launch with programmatic stream serialization
+  bool cooperative{false};  // Its PTX has grid_sync()'s marker: launch with cuLaunchCooperativeKernel
   int numArgs{0};
   int reqWorkGroupSize{0};   // From __launch_bounds__(N) in source, matches OpenCL reqd_work_group_size
 
