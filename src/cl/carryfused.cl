@@ -2611,6 +2611,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
   fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
 
   FINISH_LINE(in31, (local GF31 *) stage, u31);
+#if CP_ASYNC_W
+  barFence();   // The GF61 line reuses stage, and a thread's GF61 slots overlap other threads' GF31 slots:  all must have fetched theirs
+#endif
   START_LINE(in61, stage);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
 
