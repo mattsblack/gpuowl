@@ -179,6 +179,8 @@ jobs:
         cd build-debug
         rm -f -- *.o
         ./prpll -h
+    - name: Check that a bad -dir or -pool is reported
+      run: bash test/bad_options.sh build-debug/prpll
     - uses: actions/upload-artifact@v7
       if: always()
       with:
@@ -432,6 +434,16 @@ jobs:
         cd build-debug-metal
         rm -f -- *.o
         ./prpll -h
+    - name: Check that a bad -dir or -pool is reported
+      # Needs no GPU, so it runs on both runners.  The Metal build is checked even when the OpenCL one fails.
+      if: ${{ !cancelled() }}
+      run: |
+        rc=0
+        for build in build-debug build-debug-metal; do
+          echo "== $build"
+          bash test/bad_options.sh "$build/prpll" || rc=1
+        done
+        exit $rc
     - name: Check Metal residues on the GPU
       # The runner is a virtual machine, on whose GPU PRPLL uses long carry.  The script also compares carryFused with long carry where
       # it runs on a real Apple GPU.
