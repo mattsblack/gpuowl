@@ -568,6 +568,10 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      residue that passed; more frequent checks only shorten
                      that rollback.  The final residue is always checked, and
                      the checks at log steps take about 1%% of the test's time.
+  -use LL_JACOBI=2 : LL: run the Jacobi checks at log steps after the first one
+                     alongside the squarings, on their own queue, rather than
+                     between them.  The GCD kernels share the GPU with the
+                     squarings while they run, so the gain is at most that 1%%.
   -use 256RADIX8_W, 256RADIX8_H
                      at a WIDTH (or HEIGHT) of 256 use the radix-8 code (32
                      threads per line, no variant 0) instead of radix 4.

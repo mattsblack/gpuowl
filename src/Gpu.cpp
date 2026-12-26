@@ -31,7 +31,9 @@
 #include <cmath>
 #include <bit>
 #include <chrono>
+#include <future>
 #include <thread>
+#include <tuple>
 #include <ranges>
 #include <utility>
 
@@ -3951,6 +3953,13 @@ LlFault* llFaultAt(u64 k) {
   return nullptr;
 }
 
+// The next k after k that llFaultAt fires at (u64(-1): none), where a GRAPH_BATCH batch must stop
+u64 nextLlFault(u64 k) {
+  u64 next = u64(-1);
+  for (const LlFault& f : llFaults()) { if (f.k > k && (!f.fired || f.kind == "stuck")) { next = std::min(next, f.k); } }
+  return next;
+}
+
 // a + b mod 2^E - 1
 Words addMod(const Words& a, const Words& b, u64 E) {
   Words r(a.size());
@@ -3992,6 +4001,13 @@ Words addMod(const Words& a, const Words& b, u64 E) {
 // run (to time it), and on the final residue.  A residue that passes is saved as LLVerifiedState;  a failed check goes back to the
 // last one (or to s_0), and, as the PRP test's check, stops after 3 failures in a row or the same wrong residue twice.
 // If the first check can't run (e.g. the GCD kernels don't build on this GPU) the test goes on unchecked, with a warning.
+// -use LL_JACOBI=2 runs the checks at log steps after the first one in a thread of their own, on the GCD's own queue, while the
+// squarings go on (the first check, the final one, a recheck after a failure and one at a stop stay in line).  Its residue is
+// saved as an ordinary savefile at once and as LLVerifiedState when the check passes;  a failed one goes back as above, past
+// the squarings done meanwhile.  Whether that is faster depends on how much the GCD kernels slow the squarings while they share
+// the GPU:  both are memory bound.  Untimed, so off by default.
+// With GRAPHS and GRAPH_BATCH > 1 (as set by -tune for PRP) the squarings between log steps are launched in batches of graphs,
+// as in the PRP loop.
 LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
   assert(E == task.exponent);
   wantROE = 0;
@@ -4017,10 +4033,18 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
 #ifdef PRPLL_LL_FAULTS
   checkAll = getenv("PRPLL_LL_CHECK_ALL") != nullptr;
 #endif
+  // Every check in line with PRPLL_LL_CHECK_ALL, so that the fault tests' logs keep their order
+  bool const asyncJacobi = gcd && args.value("LL_JACOBI", 1) == 2 && !checkAll;
+  u32 const graphBatch = std::clamp(args.value("GRAPH_BATCH", 1), 1, 256);
+
+  // A check running in its own thread (LL_JACOBI=2):  the residue it checks (for the verified save) and the symbol with its time
+  struct PendingCheck { u64 k; u64 res64; Words data; double elapsed; std::future<std::pair<int, double>> result; };
+  std::optional<PendingCheck> pendingCheck;
 
   // The Jacobi symbol of s_k - 2 (-1 when it is right), logged.  When the first one of the process can't run (e.g. the GCD kernels
   // don't build on this GPU), the test goes on without the check:  nullopt.  Errors after a check has run, and stops, propagate.
   auto jacobi = [&](const Words& s, u64 k) -> std::optional<int> {
+    assert(!pendingCheck);      // the Gcd is not shared between threads
     Timer timer;
     string error;
     try {
@@ -4053,9 +4077,50 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
     return std::nullopt;
   };
 
+  // Start the check of s at k in a thread of its own (LL_JACOBI=2), on a copy of s.  Not for a zeroed residue (s = 2 or -2), which
+  // jacobi() fails at once.
+  auto startCheck = [&](const Words& s, u64 k, u64 res64, double elapsed) {
+    assert(!pendingCheck && jacobiSecs);
+    sinceCheck.reset();         // the next one 100 of its times after this one's start:  it does not hold the squarings up
+    pendingCheck.emplace(PendingCheck{k, res64, s, elapsed,
+        std::async(std::launch::async, [gcd, x = minus2(s, E), p = u32(E), link = logLink()] {
+          LogLinkScope const scope{link};     // the GCD's own log lines go to this worker's log
+          Timer timer;
+          int const got = gcd->jacobi(x, p);
+          return std::pair{got, timer.at()};
+        })});
+  };
+
+  // The result of the check started by startCheck, once it is done (with wait, after waiting for it):  logged, and a residue that
+  // passed saved as verified.  When it failed (counted), its k and res64, for rollBack.  A GCD error propagates, as one of a check
+  // in line after the first.
+  auto takeCheck = [&](bool wait) -> std::optional<std::pair<u64, u64>> {
+    if (!pendingCheck) { return std::nullopt; }
+    if (!wait && pendingCheck->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { return std::nullopt; }
+    PendingCheck p = std::move(*pendingCheck);
+    pendingCheck.reset();
+    auto const [got, secs] = p.result.get();
+    jacobiSecs = secs;
+    log("LL Jacobi check at %" PRIu64 ": %s (%d, expected -1), %.1f s, alongside the squarings\n",
+        p.k, got == -1 ? "OK" : got ? "FAILED" : "inconclusive", got, secs);
+    if (got == 1) {
+      ++nJacobi;
+      return std::pair{p.k, p.res64};
+    }
+    recheckK = 0;
+    if (got == -1) {
+      nSeqErrors = 0;
+      verifiedSaver->save({.exponent=E, .k=p.k, .data=std::move(p.data), .elapsed=p.elapsed});
+    }
+    return std::nullopt;
+  };
+
   // Go back to the last verified residue after a failed check (or a zero residue) at k:  drop the savefiles that may hold the wrong
   // residue.  Stops after 3 failures in a row or the same wrong residue twice.
   auto rollBack = [&](u64 k, u64 res64) {
+    // A check still running is of an earlier residue:  wait for it.  If it passed, the test goes back to it;  if it failed, the
+    // test goes back past it, for its failure (which covers this one).
+    if (auto const earlier = takeCheck(true)) { std::tie(k, res64) = *earlier; }
     background->waitEmpty();    // The log saves already queued, before their files are dropped
     vector<u64> const verifiedKs = verifiedSaver->listK();
     u64 const verifiedK = verifiedKs.empty() ? 0 : verifiedKs.back();
@@ -4100,6 +4165,8 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
     waitStageRead();
     pendingLog.reset();
   }
+  // Every way here goes through rollBack, which waits for a check still running;  should one be left, finish it first
+  if (auto const failed = takeCheck(true)) { rollBack(failed->first, failed->second); }
   background->waitEmpty();      // The saves already queued, before loading
   elapsedTimer.reset();
 
@@ -4146,6 +4213,28 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
   enum LEAD_TYPE leadIn = LEAD_NONE;
 
   while (true) {
+    // GRAPH_BATCH, as in the PRP loop:  batch already-captured fused squarings, stopping strictly before the next squaring that
+    // needs more than that:  a log step, the end, the -iters boundary, a test fault, and (while a log's save is being read or a
+    // check runs) the next multiple of 1000, where they are polled.  Halving the batch to fit bounds the graph cache to
+    // GRAPH_BATCH, GRAPH_BATCH / 2, ... squarings.
+    if (graphBatch > 1 && use_graphs && !useLongCarry && !args.profile && leadIn == LEAD_WIDTH && !(statsBits & 1)
+        && graph_square[1].isRecorded() && !Signal::stopRequested()) {
+      u64 boundary = std::min(roundUp(k + 1, args.logStep), kEnd);
+      if (args.iters) { boundary = std::min(boundary, startK + args.iters); }
+      if (pendingLog || pendingCheck) { boundary = std::min(boundary, roundUp(k + 1, 1000)); }
+#ifdef PRPLL_LL_FAULTS
+      boundary = std::min(boundary, nextLlFault(k));
+#endif
+      u32 repeat = graphBatch;
+      while (repeat > 1 && k + repeat >= boundary) { repeat /= 2; }
+      if (repeat > 1) {
+        graph_square[1].launchRepeated(&queue, repeat);
+        queue.incSquareCount(repeat);
+        k += repeat;
+        continue;
+      }
+    }
+
     ++k;
     bool const userStop = (args.iters && k - startK >= args.iters) || Signal::stopRequested();
     bool doStop = (k >= kEnd) || userStop;
@@ -4195,6 +4284,13 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
       // Save a log's state once its read is done.  Only look every 1000 squarings:  on ROCm asking for an event's status
       // every squaring is slow.
       if (pendingLog && k % 1000 == 0 && stageReadDone() && !finishLog()) { goto reload; }
+      // The same for a check running alongside (LL_JACOBI=2)
+      if (pendingCheck && k % 1000 == 0) {
+        if (auto const failed = takeCheck(false)) {
+          rollBack(failed->first, failed->second);
+          goto reload;
+        }
+      }
       continue;
     }
 
@@ -4203,8 +4299,25 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
       goto reload;
     }
 
+    // A check running alongside:  collected if it is done, waited for at a stop or the end
+    if (pendingCheck && doStop) { log("Waiting for the Jacobi check at %" PRIu64 "\n", pendingCheck->k); }
+    if (auto const failed = takeCheck(doStop)) {
+      rollBack(failed->first, failed->second);
+      if (userStop) { throw "stop requested"; }
+      goto reload;
+    }
+
     bool const doJacobi = jacobiOn
         && (k >= kEnd || (recheckK && k >= recheckK) || !jacobiSecs || checkAll || sinceCheck.at() >= 100 * jacobiSecs);
+
+    // and before the next check, which uses the same Gcd
+    if (doJacobi) {
+      if (auto const failed = takeCheck(true)) {
+        rollBack(failed->first, failed->second);
+        if (userStop) { throw "stop requested"; }
+        goto reload;
+      }
+    }
 
     if (!doStop && !doJacobi) {
       // The save needs the residue, read while the squarings go on;  the zero check comes with the save
@@ -4239,7 +4352,12 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
       res64 = (u64(data[1]) << 32) | data[0];
     }
 
-    if (doJacobi && !failed) {
+    // The checks at log steps after the first one, alongside the squarings with LL_JACOBI=2;  a zeroed residue fails at once
+    bool const inBackground = doJacobi && !failed && asyncJacobi && jacobiOn && jacobiSecs && k < kEnd && !doStop
+        && !(recheckK && k >= recheckK) && data != makeWords(E, 2) && data != minus2({}, E);
+    if (inBackground) {
+      startCheck(data, k, res64, elapsedBefore + elapsedTimer.at());
+    } else if (doJacobi && !failed) {
       std::optional<int> const symbol = jacobi(data, k);
       if (symbol == 1) {
         failed = true;
