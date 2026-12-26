@@ -59,6 +59,21 @@ bool fft32TableBpw(u32 size, float* bpw) {
   return true;
 }
 
+// The bpw of the shape W:M:H with M a power of two, for interpolating a PFA middle (see FFTShape's constructor).  Up to MIDDLE 16 the shape
+// itself.  Above, an equal-size shape with MIDDLE 16 and a larger width (then height):  the NTT and hybrid types' limits depend mostly
+// on the size (the NTT is exact;  every listed NTT shape of a size has the same value).  Past 4K:16:2K the table ends, so the
+// 4K:8:2K to 4K:16:2K slope is extended.
+array<float, NUM_BPW_ENTRIES> pow2MiddleBpw(enum FFT_TYPES t, u32 w, u32 m, u32 h) {
+  if (m <= 16) { return FFTShape{t, w, m, h}.bpw; }
+  while (m > 16 && w < 4096) { m /= 2; w *= 2; }
+  while (m > 16 && h < 2048) { m /= 2; h *= 2; }
+  if (m <= 16) { return FFTShape{t, w, m, h}.bpw; }
+  auto const b16 = FFTShape{t, w, 16, h}.bpw, b8 = FFTShape{t, w, 8, h}.bpw;
+  array<float, NUM_BPW_ENTRIES> b;
+  for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) { b[j] = b16[j] + float(log2(m / 16.0)) * (b16[j] - b8[j]); }
+  return b;
+}
+
 } // namespace
 
 // Accepts:
@@ -115,8 +130,9 @@ vector<FFTShape> FFTShape::allShapes(u32 sizeFrom, u32 sizeTo, bool withFp32M31)
   for (enum FFT_TYPES const type : types) {
     for (u32 const width : {256, 512, 1024, 2048, 4096}) {
       for (u32 const height : {256, 512, 1024, 2048}) {
-        for (u32 const middle : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
+        for (u32 const middle : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21, 33}) {
           if (middle == 1 && (width != 256 || height != 256)) continue;  // MIDDLE=1 only for the 128K FFT; larger sizes are better with MIDDLE > 1
+          if (middle > 16 && !(pfaType(type) && pfaMiddle(middle, type))) continue;  // MIDDLE 21 and 33 are PFA only
           if (type != FFT64 && type != FFT32 && (middle & (middle - 1)) && !(pfaMiddle(middle, type) && pfaType(type))) continue;  // Reject unsupported middles in NTTs and hybrid FFTs
           u32 const sz = width * height * middle * 2;
           if (sizeFrom <= sz && sz <= sizeTo) {
@@ -164,8 +180,8 @@ FFTShape::FFTShape(enum FFT_TYPES t, u32 w, u32 m, u32 h) :
 
   // Same limits FFTConfig applies to a full spec.  Shapes can also arrive here from -tune / -info / size ranges, and a
   // too-small one (e.g. 128:2:128) drives middle to 0 in the fallback below and then loops forever.
-  if ((w != 256 && w != 512 && w != 1024 && w != 2048 && w != 4096) || m < 1 || m > 16 || (h != 256 && h != 512 && h != 1024 && h != 2048)) {
-    log("Invalid FFT shape %u:%u:%u (width 256/512/1024/2048/4096, middle 1..16, height 256/512/1024/2048)\n", w, m, h);
+  if ((w != 256 && w != 512 && w != 1024 && w != 2048 && w != 4096) || !validMiddle(m) || (h != 256 && h != 512 && h != 1024 && h != 2048)) {
+    log("Invalid FFT shape %u:%u:%u (width 256/512/1024/2048/4096, middle 1..16, 21 or 33, height 256/512/1024/2048)\n", w, m, h);
     throw "Invalid FFT shape";
   }
 
@@ -185,11 +201,12 @@ FFTShape::FFTShape(enum FFT_TYPES t, u32 w, u32 m, u32 h) :
     }
   } else if (isPfa()) {
     // Interpolate in log2(size) between the W:M0:H and W:2*M0:H shapes of the same type, M0 the largest power of two below MIDDLE.
+    // Above MIDDLE 16 (21 and 33) see pow2MiddleBpw.
     u32 m0 = 1;
     while (2 * m0 < m) m0 *= 2;
-    FFTShape const lo{t, w, m0, h}, hi{t, w, 2 * m0, h};
+    array<float, NUM_BPW_ENTRIES> const lo = pow2MiddleBpw(t, w, m0, h), hi = pow2MiddleBpw(t, w, 2 * m0, h);
     float const f = float(log2(double(m) / m0));
-    for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) bpw[j] = lo.bpw[j] + f * (hi.bpw[j] - lo.bpw[j]);
+    for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) bpw[j] = lo[j] + f * (hi[j] - lo[j]);
   } else if (float b; t == FFT32 && fft32TableBpw(size(), &b)) {
     // Assume this fft spec is worse than measured fft specs (as below), an odd middle more so (53:256:7:256 above)
     b -= (middle % 2) ? 0.10f : 0.05f;
@@ -312,8 +329,12 @@ FFTConfig::FFTConfig(const string& spec) {
       log("Width must be 256, 512, 1024, 2048, or 4096.\n");
       throw "Invalid FFT spec";
     }
-    if (m < 1 || m > 16) {
-      log("Middle must be between 1 and 16.\n");
+    if (!FFTShape::validMiddle(m)) {
+      log("Middle must be between 1 and 16, or 21 or 33.\n");
+      throw "Invalid FFT spec";
+    }
+    if (m > 16 && !(FFTShape::pfaType(fft_type) && FFTShape::pfaMiddle(m, fft_type))) {
+      log("Middle 21 is only for the NTT and hybrid FFT types, and 33 also not for type 51 (FP64+M31).\n");
       throw "Invalid FFT spec";
     }
     if (h != 256 && h != 512 && h != 1024 && h != 2048) {
@@ -321,7 +342,7 @@ FFTConfig::FFTConfig(const string& spec) {
       throw "Invalid FFT spec";
     }
     if (fft_type != FFT64 && fft_type != FFT32 && (m & (m - 1)) && !(FFTShape::pfaMiddle(m, fft_type) && FFTShape::pfaType(fft_type))) {
-      log("NTT and hybrid FFT middle must be 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 14 or 16 (also 5, 10 and 15 for the types with GF61 but no GF31).\n");
+      log("NTT and hybrid FFT middle must be 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 14, 16, 21 or 33 (also 5, 10 and 15 for the types with GF61 but no GF31).\n");
       throw "Invalid FFT spec";
     }
   }
@@ -484,6 +505,7 @@ vector<FFTConfig> FFTConfig::untunedFits(const Args& args, u64 E) {
   });
   vector<FFTConfig> candidates;
   for (const FFTShape& shape : shapes) {
+    if (shape.middle > 16) { continue; }     // MIDDLE 21 and 33 only from -fft or tune.txt (-tune times them):  untimed on GPUs so far
     if (std::ranges::any_of(candidates, [&](const FFTConfig& c) { return c.shape.fft_type == shape.fft_type; })) { continue; }
     for (u32 const v : {101, 202}) {
       if (FFTConfig fft{shape, v, CARRY_AUTO}; fits(fft) && (fp64 || !fft.FFT_FP64)) { candidates.push_back(fft); break; }
@@ -578,7 +600,7 @@ std::optional<Pm1Fft> nextFit(const Args& args, u64 E, const FFTConfig& cur) {
 
   std::optional<FFTConfig> best;
   for (const FFTShape& shape : FFTShape::allShapes()) {
-    if (shape.fft_type != cur.shape.fft_type) { continue; }
+    if (shape.fft_type != cur.shape.fft_type || shape.middle > 16) { continue; }    // No MIDDLE 21 or 33, as untunedFits
     for (u32 const v : {101, 202}) {
       FFTConfig const fft{shape, v, CARRY_AUTO};
       if (fits(fft) && (!best || fft.size() < best->size() || (fft.size() == best->size() && fft.maxExp() > best->maxExp()))) { best = fft; }

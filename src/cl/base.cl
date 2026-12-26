@@ -307,7 +307,8 @@ typedef uint u32;
 typedef long i64;
 typedef ulong u64;
 
-// PFA: MIDDLE = PFA * PFA_M2, with PFA = 3, 7, 9 or 11 (also 5 and 15 without GF31) and PFA_M2 a power of two, on an NTT or hybrid type is done as a Good-Thomas
+// PFA: MIDDLE = PFA * PFA_M2, with PFA = 3, 7, 9 or 11 (also 5 and 15 without GF31) and PFA_M2 a power of two, or MIDDLE = PFA = 21 or 33 (3 * 7 and
+// 3 * 11, see fft21.cl and fft33.cl;  33 not with FP64), on an NTT or hybrid type is done as a Good-Thomas
 // prime-factor transform.  The ND pairs of words are split into PFA rows of PFA_L pairs by the Chinese remainder theorem: pair p is
 // in row p % PFA at binary index p % PFA_L.  Each row is an ordinary power-of-two transform of WIDTH * PFA_M2 * SMALL_HEIGHT pairs
 // (width, middle radix PFA_M2, height).  The radix-PFA between the rows (fftMiddleIn/Out) uses only a PFA-th root of unity, which
@@ -321,8 +322,14 @@ typedef ulong u64;
 #define PFA 0
 #endif
 #if PFA
-#if (PFA != 3 && PFA != 5 && PFA != 7 && PFA != 9 && PFA != 11 && PFA != 13 && PFA != 15) || MIDDLE % PFA || ((MIDDLE / PFA) & (MIDDLE / PFA - 1))
-#error PFA needs MIDDLE = 3, 5, 7, 9, 11, 13 or 15 times a power of two
+#if (PFA != 3 && PFA != 5 && PFA != 7 && PFA != 9 && PFA != 11 && PFA != 13 && PFA != 15 && PFA != 21 && PFA != 33) || MIDDLE % PFA || ((MIDDLE / PFA) & (MIDDLE / PFA - 1))
+#error PFA needs MIDDLE = 3, 5, 7, 9, 11, 13 or 15 times a power of two, or 21 or 33
+#endif
+#if (PFA == 21 || PFA == 33) && MIDDLE != PFA
+#error PFA 21 and 33 are only for MIDDLE 21 and 33
+#endif
+#if PFA == 33 && FFT_FP64
+#error PFA 33 is not for the types with FP64 (trigCoefs has no table for an odd factor 33)
 #endif
 #if PFA == 13 && FFT_TYPE != 0                  // FFT64
 #error PFA 13 is only for FFT64

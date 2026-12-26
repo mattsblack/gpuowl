@@ -86,7 +86,7 @@ TrigCoefs trigCoefs(u32 n) {
   auto [mid, twos] = splitTwos(n);
   assert(twos >= 1 && (twos & (twos - 1)) == 0 && (twos % 4 == 0));
   assert(mid % 2 == 1);
-  assert(mid <= 15 || (mid % 625 == 0 && mid / 625 <= 13));
+  assert(mid <= 15 || mid == 21 || (mid % 625 == 0 && mid / 625 <= 13));    // 21:  MIDDLE 21 of FFT6431 (MUL_TAB's 147)
 
   double const scale = 1.0 / (twos / 4);
   for (u32 i = 0; i < MUL_TAB.size(); ++i) {
