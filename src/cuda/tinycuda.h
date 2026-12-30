@@ -31,6 +31,7 @@ struct _cl_command_queue {
   CUstream stream;
   cl_context context;
   bool profiling;
+  int priority{0};   // The stream's priority (see cudaSetQueuePriority), 0 is the default and the lowest
 };
 using cl_command_queue = _cl_command_queue*;
 
@@ -66,6 +67,7 @@ struct _cl_kernel {
   CUmodule parentModule{};  // Keep reference so module isn't unloaded
   bool pdl{false};          // Its PTX waits on the predecessor (griddepcontrol.wait): launch with programmatic stream serialization
   int numArgs{0};
+  int carveout{0};           // The CARVEOUT setting applied to func (see applyCarveout)
   int reqWorkGroupSize{0};   // From __launch_bounds__(N) in source, matches OpenCL reqd_work_group_size
 
   // Argument accumulator for setArg/launch pattern

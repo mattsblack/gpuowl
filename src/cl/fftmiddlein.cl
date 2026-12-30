@@ -32,7 +32,7 @@ KERNEL_CAP(IN_WG) fftMiddleIn(PA_MI(T2) out, CPA_MI(T2) in, u32 base, Trig trig)
   u32 x = startx + mx;
   u32 y = starty + my;
 
-#if FFT_TYPE == FFT64
+#if FFT_TYPE == FFT64 || PDL == 2
   dependentLaunchWait();   // Previous kernel was carryfused that launched dependents before writing FP64 data
 #endif
 
@@ -97,7 +97,7 @@ KERNEL_CAP(IN_WG) fftMiddleIn(PA_MI(T2) out, CPA_MI(T2) in, u32 base, Trig trig)
   u32 x = startx + mx;
   u32 y = starty + my;
 
-#if FFT_TYPE == FFT32
+#if FFT_TYPE == FFT32 || PDL == 2
   dependentLaunchWait();   // Previous kernel was carryfused that launched dependents before writing FP32 data
 #endif
 
@@ -162,7 +162,7 @@ KERNEL_CAP(IN_WG) fftMiddleInGF31(PA_MI(T2) out, CPA_MI(T2) in, u32 base, Trig t
   u32 x = startx + mx;
   u32 y = starty + my;
 
-#if FFT_TYPE == FFT31
+#if FFT_TYPE == FFT31 || PDL == 2
   dependentLaunchWait();   // Previous kernel was carryfused that launched dependents before writing GF31 data
 #endif
 
@@ -227,7 +227,7 @@ KERNEL_CAP(IN_WG) fftMiddleInGF61(PA_MI(T2) out, CPA_MI(T2) in, u32 base, Trig t
   u32 x = startx + mx;
   u32 y = starty + my;
 
-#if FFT_TYPE == FFT61
+#if FFT_TYPE == FFT61 || PDL == 2
   dependentLaunchWait();   // Previous kernel was carryfused that launched dependents before writing GF31 data
 #endif
 
@@ -340,7 +340,7 @@ KERNEL_CAP((TILE64*TILE64)) fftMiddleIn(PA_MI(T2) out, PA_MI(T2) in, u32 base, T
   u32 x = startx + me % TILE64;
   u32 y = starty + me / TILE64;
 
-#if FFT_TYPE == FFT64
+#if FFT_TYPE == FFT64 || PDL == 2
   dependentLaunchWait();   // Previous kernel was carryfused that launched dependents before writing FP64 data
 #endif
 
@@ -403,7 +403,7 @@ KERNEL_CAP((TILE32*TILE32)) fftMiddleIn(PA_MI(T2) out, PA_MI(T2) in, u32 base, T
   u32 x = startx + me % TILE32;
   u32 y = starty + me / TILE32;
 
-#if FFT_TYPE == FFT32
+#if FFT_TYPE == FFT32 || PDL == 2
   dependentLaunchWait();   // Previous kernel was carryfused that launched dependents before writing FP32 data
 #endif
 
@@ -466,7 +466,7 @@ KERNEL_CAP((TILE32*TILE32)) fftMiddleInGF31(PA_MI(T2) out, PA_MI(T2) in, u32 bas
   u32 x = startx + me % TILE32;
   u32 y = starty + me / TILE32;
 
-#if FFT_TYPE == FFT31
+#if FFT_TYPE == FFT31 || PDL == 2
   dependentLaunchWait();   // Previous kernel was carryfused that launched dependents before writing GF31 data
 #endif
 
@@ -529,7 +529,7 @@ KERNEL_CAP((TILE64*TILE64)) fftMiddleInGF61(PA_MI(T2) out, PA_MI(T2) in, u32 bas
   u32 x = startx + me % TILE64;
   u32 y = starty + me / TILE64;
 
-#if FFT_TYPE == FFT61
+#if FFT_TYPE == FFT61 || PDL == 2
   dependentLaunchWait();   // Previous kernel was carryfused that launched dependents before writing GF31 data
 #endif
 
@@ -574,14 +574,14 @@ KERNEL_CAP((TILE64*TILE64)) fftMiddleInGF61(PA_MI(T2) out, PA_MI(T2) in, u32 bas
 #if MSPLIT_FP64
 KERNEL_CAP((MS * MSPLIT_G(TILE64))) fftMiddleIn(PA_MI(T2) out, MSPLIT_CIN(PA_MI, CPA_MI) in, u32 base, Trig trig) {
   local T2 lds[MS_LDS(MSPLIT_G(TILE64))];
-  msplitIn((P(T2)) (out), (CP(T2)) (in), trig, (Trig) (trig + MSPLIT_XT64), lds, FFT_TYPE == FFT64);
+  msplitIn((P(T2)) (out), (CP(T2)) (in), trig, (Trig) (trig + MSPLIT_XT64), lds, FFT_TYPE == FFT64 || PDL == 2);
 }
 #endif
 
 #if MSPLIT_GF61
 KERNEL_CAP((MS * MSPLIT_G(TILE64))) fftMiddleInGF61(PA_MI(T2) out, MSPLIT_CIN(PA_MI, CPA_MI) in, u32 base, Trig trig) {
   local GF61 lds[MS_LDS(MSPLIT_G(TILE64))];
-  msplitIn((P(GF61)) (out + DISTGF61), (CP(GF61)) (in + DISTGF61), (TrigGF61) (trig + DISTMTRIGGF61), (TrigGF61) (trig + MSPLIT_XT61), lds, FFT_TYPE == FFT61);
+  msplitIn((P(GF61)) (out + DISTGF61), (CP(GF61)) (in + DISTGF61), (TrigGF61) (trig + DISTMTRIGGF61), (TrigGF61) (trig + MSPLIT_XT61), lds, FFT_TYPE == FFT61 || PDL == 2);
 }
 #endif
 

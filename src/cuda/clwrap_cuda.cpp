@@ -422,6 +422,11 @@ int clCompileProgram(cl_program prog, unsigned  /*nDevices*/, const cl_device_id
   nvrtcOpts.emplace_back("--fmad=true");
   if (needsZeroFix) { nvrtcOpts.emplace_back("-DNVRTC_ZERO_FIX=1"); }
 
+  // NVRTC 12.9 and newer look every compile up in the CUDA driver's JIT cache, through private tables of the libcuda.so in this process
+  // (even with CUDA_CACHE_DISABLE=1).  PRPLL keeps a kernel cache of its own (see KernelCompiler), and compiles on several threads.
+  // Without that lookup NVRTC does not touch the driver.  NVRTC 12.8 and older have no such cache and reject the option.
+  if (nvrtcMajor * 100 + nvrtcMinor >= 1209) { nvrtcOpts.emplace_back("--no-cache"); }
+
   // NOTE: --restrict (all kernel pointers are __restrict__) was tested but causes GPU read
   // errors — some PRPLL kernels use in-place operations where in/out buffers alias.
   // Do NOT enable globally. The compiler still auto-uses __ldg() for const pointers on sm_35+.
@@ -676,25 +681,6 @@ cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
   }
   moduleRetain(k->parentModule);  // kernel keeps the module alive past clReleaseProgram
 
-  // Shared memory carveout: default adaptive carveout is optimal for mixed kernel workloads.
-  // Remainder of memory will be used for L1 cache.
-// This was not measurably faster on my 570Ti Laptop.  We should try it on other GPUs.
-// If MULTI_Q is set, we might need to set all the middleIn, tailSquare, and middleOut kernels to use the same carveout value (which
-// negates the primary benefit since middleIn and middleOut are the kernels using low carveouts).  For now, disable the capability by default.
-if (getenv("TRY_LDS_CARVEOUT"))
-  {
-    int numRegs = 0, shmem = 0, maxThreads = 0, maxShared = 0;
-    cuFuncGetAttribute(&numRegs, CU_FUNC_ATTRIBUTE_NUM_REGS, k->func);
-    cuFuncGetAttribute(&shmem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, k->func);
-    cuFuncGetAttribute(&maxThreads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, k->func);
-    cuDeviceGetAttribute(&maxShared, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, prog->context->dev);
-
-    int max_occupancy = 65536 / (numRegs * maxThreads);         // Maximum occupancy due to register pressure
-    int carveout = 100 * (max_occupancy * shmem) / maxShared;   // Percent of shared memory needed for max occupancy
-    if (carveout > 100) carveout = 100;
-    cuFuncSetAttribute(k->func, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout);
-  }
-		  
   // Parse .maxntid from PTX to get __launch_bounds__ value, and -- at -v 10, gated the same
   // way as the AMD side's assembly dump (see KernelCompiler::compile()) -- log register/shared/
   // local-mem stats and save this kernel's own PTX slice to disk. PTX pattern:
@@ -902,6 +888,27 @@ cl_command_queue clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id
 
 // ---- Enqueue operations ----
 
+// -use CARVEOUT (see cudaSetCarveout), applied to a kernel by its next launch
+static std::atomic<int> g_carveout{0};
+
+// Set how the SM's unified L1 / shared memory is split while this kernel runs.  The driver rounds the percentage up to a size the GPU has
+// (e.g. 0, 8, 16, 32, 64 or 100 KB on GeForce RTX 30 to 50) and leaves the rest to the L1 cache.
+static void applyCarveout(cl_kernel k, int setting) {
+  int percent = CU_SHAREDMEM_CARVEOUT_DEFAULT;
+  if (setting == 1) {
+    KernelResources const r = cudaKernelResources(k);
+    CudaSmLimits const sm = cudaSmLimits();
+    int const bytes = cudaBlocksPerSM(r, sm) * (r.sharedBytes ? r.sharedBytes + sm.reservedSharedPerBlock : 0);
+    percent = sm.sharedPerSM > 0 ? std::min(100, (int) ((100LL * bytes + sm.sharedPerSM - 1) / sm.sharedPerSM)) : percent;
+  } else if (setting > 1) {
+    percent = std::min(100, setting);
+  }
+  if (CUresult const r = cuFuncSetAttribute(k->func, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, percent); r != CUDA_SUCCESS) {
+    logCudaError("Setting the shared memory carveout", r);
+  }
+  k->carveout = setting;
+}
+
 // One launch for the three paths below. For a kernel whose code waits on
 // its predecessor (k->pdl, see clCreateKernel; CUDA 12+, where
 // cuLaunchKernelEx exists), the launch carries
@@ -910,13 +917,24 @@ cl_command_queue clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id
 // griddepcontrol.launch_dependents (that one's tail overlapping this one's
 // prologue), and this kernel's griddepcontrol.wait holds its reads until
 // the previous one has completed. Every other kernel is launched as before.
+// A queue with a priority (see cudaSetQueuePriority) also passes it with each launch, so that a graph recorded from the queue has it in
+// its nodes: a graph is launched on one stream, whose priority would otherwise apply to every kernel in it (see graphInstantiateFlags).
 static CUresult launchKernel(cl_kernel k, unsigned numBlocksX, unsigned numBlocksY, unsigned lsX, unsigned lsY,
-                             CUstream stream, void** argPtrs) {
+                             cl_command_queue q, void** argPtrs) {
+  CUstream const stream = q->stream;
+  if (int const carveout = g_carveout; k->carveout != carveout) { applyCarveout(k, carveout); }
 #if CUDA_VERSION >= 12000
-  if (k->pdl) {
-    CUlaunchAttribute attr{};
-    attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-    attr.value.programmaticStreamSerializationAllowed = 1;
+  if (k->pdl || q->priority) {
+    CUlaunchAttribute attrs[2]{};
+    unsigned numAttrs = 0;
+    if (k->pdl) {
+      attrs[numAttrs].id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+      attrs[numAttrs++].value.programmaticStreamSerializationAllowed = 1;
+    }
+    if (q->priority) {
+      attrs[numAttrs].id = CU_LAUNCH_ATTRIBUTE_PRIORITY;
+      attrs[numAttrs++].value.priority = q->priority;
+    }
     CUlaunchConfig config{};
     config.gridDimX = numBlocksX;
     config.gridDimY = numBlocksY;
@@ -926,8 +944,8 @@ static CUresult launchKernel(cl_kernel k, unsigned numBlocksX, unsigned numBlock
     config.blockDimZ = 1;
     config.sharedMemBytes = 0;
     config.hStream = stream;
-    config.attrs = &attr;
-    config.numAttrs = 1;
+    config.attrs = attrs;
+    config.numAttrs = numAttrs;
     return cuLaunchKernelEx(&config, k->func, argPtrs, nullptr);
   }
 #endif
@@ -963,7 +981,7 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
     ev->hasTimings = true;
     ev->commandType = CL_COMMAND_NDRANGE_KERNEL;
     cuEventRecord(ev->start, q->stream);
-    CUresult const r = launchKernel(k, numBlocksX, numBlocksY, lsX, lsY, q->stream, argPtrs);
+    CUresult const r = launchKernel(k, numBlocksX, numBlocksY, lsX, lsY, q, argPtrs);
     cuEventRecord(ev->end, q->stream);
     *event = ev;
     return clResult("clEnqueueNDRangeKernel", r);
@@ -978,7 +996,7 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
     if (!pStart) { cuEventCreate(&pStart, CU_EVENT_DEFAULT); cuEventCreate(&pEnd, CU_EVENT_DEFAULT); }
 
     cuEventRecord(pStart, q->stream);
-    CUresult const r = launchKernel(k, numBlocksX, numBlocksY, lsX, lsY, q->stream, argPtrs);
+    CUresult const r = launchKernel(k, numBlocksX, numBlocksY, lsX, lsY, q, argPtrs);
     cuEventRecord(pEnd, q->stream);
     cuEventSynchronize(pEnd);
     float ms = 0;
@@ -1010,7 +1028,7 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
     return clResult("clEnqueueNDRangeKernel", r);
   }
 
-  CUresult const r = launchKernel(k, numBlocksX, numBlocksY, lsX, lsY, q->stream, argPtrs);
+  CUresult const r = launchKernel(k, numBlocksX, numBlocksY, lsX, lsY, q, argPtrs);
   if (r != CUDA_SUCCESS) {
     const char* errName = nullptr;
     cuGetErrorName(r, &errName);
@@ -1443,6 +1461,7 @@ CudaSmLimits cudaSmLimits() {
   cuDeviceGetAttribute(&m.regsPerBlock, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK, dev);
   cuDeviceGetAttribute(&m.maxThreadsPerSM, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, dev);
   cuDeviceGetAttribute(&m.sharedPerSM, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, dev);
+  cuDeviceGetAttribute(&m.numSMs, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
 #if CUDA_VERSION >= 11000
   cuDeviceGetAttribute(&m.maxBlocksPerSM, CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR, dev);
   cuDeviceGetAttribute(&m.reservedSharedPerBlock, CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK, dev);
@@ -1450,6 +1469,16 @@ CudaSmLimits cudaSmLimits() {
 #endif
   if (m.maxBlocksPerSM <= 0) { m.maxBlocksPerSM = 16; }   // the smallest limit of any architecture since Kepler
   return m;
+}
+
+int cudaBlocksPerSM(const KernelResources& r, const CudaSmLimits& sm) {
+  if (r.threads <= 0) { return 0; }
+  int const warps = (r.threads + 31) / 32;
+  int blocks = std::min(sm.maxBlocksPerSM, sm.maxThreadsPerSM / r.threads);
+  // A block's registers are allocated per warp, in units of 256
+  if (r.regs > 0) { blocks = std::min(blocks, sm.regsPerSM / ((r.regs * 32 + 255) / 256 * 256 * warps)); }
+  if (r.sharedBytes > 0) { blocks = std::min(blocks, sm.sharedPerSM / (r.sharedBytes + sm.reservedSharedPerBlock)); }
+  return blocks;
 }
 
 // Register limits are not NVRTC options: NVRTC accepts --maxrregcount without warning, but the CUBIN its ptxas builds ignores it
@@ -1548,6 +1577,52 @@ void cudaSetL1Config(int x) {
                        x == 1 ? CU_FUNC_CACHE_PREFER_SHARED :          // prefer larger shared memory and smaller L1 cache
                        x == 2 ? CU_FUNC_CACHE_PREFER_L1 :              // prefer larger L1 cache and smaller shared memory
                        CU_FUNC_CACHE_PREFER_EQUAL);                    // prefer equal sized L1 cache and shared memory
+}
+
+void cudaSetCarveout(int setting) { g_carveout = setting; }
+
+static std::atomic<bool> g_queuePriorities{false};    // Whether a queue was ever given a priority
+
+bool cudaSetQueuePriority(cl_command_queue q) {
+#if CUDA_VERSION >= 12000
+  ensureContextCurrent();
+  int least = 0, greatest = 0;
+  if (cuCtxGetStreamPriorityRange(&least, &greatest) != CUDA_SUCCESS || greatest >= least) { return false; }    // Lower numbers are higher priorities
+  // A stream's priority is set when it is created
+  CUstream stream{};
+  if (CUresult const r = cuStreamCreateWithPriority(&stream, CU_STREAM_NON_BLOCKING, greatest); r != CUDA_SUCCESS) {
+    logCudaError("cuStreamCreateWithPriority", r);
+    return false;
+  }
+  cuStreamDestroy(q->stream);
+  q->stream = stream;
+  q->priority = greatest;
+  g_queuePriorities = true;
+  return true;
+#else
+  (void) q;
+  return false;
+#endif
+}
+
+int cudaSetSyncDomain(cl_command_queue q, int domain) {
+#if CUDA_VERSION >= 12000
+  ensureContextCurrent();
+  CUdevice dev{};
+  int count = 1;
+  if (cuCtxGetDevice(&dev) != CUDA_SUCCESS ||
+      cuDeviceGetAttribute(&count, CU_DEVICE_ATTRIBUTE_MEM_SYNC_DOMAIN_COUNT, dev) != CUDA_SUCCESS || count <= 1) { return 1; }
+  CUstreamAttrValue attr{};
+  attr.memSyncDomainMap.default_ = attr.memSyncDomainMap.remote = (unsigned char) (domain % count);
+  if (CUresult const r = cuStreamSetAttribute(q->stream, CU_STREAM_ATTRIBUTE_MEM_SYNC_DOMAIN_MAP, &attr); r != CUDA_SUCCESS) {
+    logCudaError("Setting the memory synchronization domain", r);
+    return 1;
+  }
+  return count;
+#else
+  (void) q; (void) domain;
+  return 1;
+#endif
 }
 
 // Set L2 cache persistence for multiple read-only buffers on the given stream.
@@ -1668,6 +1743,12 @@ bool clIsGraphSupported(cl_device_id dev) {
   return (major >= 6);
 }
 
+#if CUDA_VERSION >= 12000
+// With queue priorities, kernels take the priority recorded in their graph node (see launchKernel), not that of the stream the graph is
+// launched on.
+static unsigned long long graphInstantiateFlags() { return g_queuePriorities ? CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY : 0; }
+#endif
+
 int clGraphBeginRecording(cl_command_queue q) {
   ensureContextCurrent();
   CUresult r = cuStreamBeginCapture(q->stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
@@ -1680,7 +1761,7 @@ int clGraphEndRecording(cl_command_queue q, cl_graph* graph) {
   g->queue = q;
   CUresult r = cuStreamEndCapture(q->stream, &g->graph);
 #if CUDA_VERSION >= 12000
-  if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, 0);
+  if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, graphInstantiateFlags());
 #elif CUDA_VERSION >= 11040
   if (r == CUDA_SUCCESS) r = cuGraphInstantiateWithFlags(&g->graphExec, g->graph, 0);
 #else
@@ -1727,7 +1808,7 @@ int clGraphRepeat(cl_graph original, unsigned count, cl_graph* result) {
     previous = current;
   }
 #if CUDA_VERSION >= 12000
-  if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, 0);
+  if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, graphInstantiateFlags());
 #elif CUDA_VERSION >= 11040
   if (r == CUDA_SUCCESS) r = cuGraphInstantiateWithFlags(&g->graphExec, g->graph, 0);
 #else

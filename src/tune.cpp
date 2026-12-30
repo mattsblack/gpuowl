@@ -1425,7 +1425,7 @@ void Tune::tune() {
     }
 #endif
 
-    // A Minimal tune leaves the settings from here to CMUL61WHERE, the unrolls, 256RADIX8 and PDL at their defaults:  on an RTX 5080 and a
+    // A Minimal tune leaves the settings from here to CMUL61WHERE, the unrolls, 256RADIX8, PDL and CARVEOUT at their defaults:  on an RTX 5080 and a
     // Radeon VII they made 0.5% or less.
     // Find best TAIL_TRIGS31 setting
     if (time_NTTs && !minimal) {
@@ -1638,6 +1638,8 @@ void Tune::tune() {
       u64 exponent = primes.prevPrime(fft.maxExp());
       u32 best_l1cuda = 0;
       u32 current_l1cuda = args->value("L1CUDA", 0);
+      u32 const carveout = args->value("CARVEOUT", 0);      // L1CUDA has no effect with one.  Below, CARVEOUT=0 is timed with the best L1CUDA.
+      args->flags["CARVEOUT"] = "0";
       double best_cost = -1.0;
       double current_cost = -1.0;
       for (u32 l1cuda : {0, 1, 3}) {
@@ -1650,6 +1652,7 @@ void Tune::tune() {
       log("Best L1CUDA is %u.  Default L1CUDA is 0.\n", best_l1cuda);
       configsUpdate(current_cost, best_cost, 0.000, "L1CUDA", best_l1cuda, newConfigKeyVals, suggestedConfigKeyVals);
       args->flags["L1CUDA"] = to_string(best_l1cuda);
+      args->flags["CARVEOUT"] = to_string(carveout);
     }
 
     // Find best GRAPHS and GRAPH_BATCH settings, together: GRAPH_BATCH (squarings per graph launch) only applies to GRAPHS=1.  Require a
@@ -1680,24 +1683,35 @@ void Tune::tune() {
       args->flags["GRAPH_BATCH"] = to_string(best_batch);
     }
 
-    // Find best PDL setting (programmatic dependent launch, sm_90 and up), after GRAPHS: it changes how the kernels of a graph start
-    if (!minimal && getNvidiaComputeCapability(shared.context->deviceId()) >= 900) {
+    // Find best CARVEOUT (split of the L1 / shared memory) and, on sm_90 and up, PDL (programmatic dependent launch), after GRAPHS: it
+    // changes how the kernels of a graph start.  Together, as PDL can only overlap two kernels that have the same split:  with the
+    // driver's split per kernel (0) or one that fits each (1) it may do nothing.  A CARVEOUT also replaces L1CUDA.
+    if (!minimal) {
       FFTConfig fft{*defaultShape, variant, CARRY_AUTO};
       u64 exponent = primes.prevPrime(fft.maxExp());
-      u32 best_pdl = 0;
-      u32 const current_pdl = args->value("PDL", 0);
+      bool const hasPdl = getNvidiaComputeCapability(shared.context->deviceId()) >= 900;
+      u32 best_pdl = 0, best_carveout = 0;
+      u32 const current_pdl = hasPdl ? args->value("PDL", 0) : 0;
+      u32 const current_carveout = args->value("CARVEOUT", 0);
       double best_cost = -1.0;
       double current_cost = -1.0;
-      for (u32 pdl : {0, 1}) {
-        args->flags["PDL"] = to_string(pdl);
-        double cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using PDL=%u is %6.1f\n", fft.spec().c_str(), pdl, cost);
-        if (pdl == current_pdl) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_pdl = pdl; }
+      for (u32 pdl : {0, 1, 2}) {
+        if (pdl && !hasPdl) { continue; }
+        for (u32 carveout : {0, 1, 64, 100}) {
+          if (pdl && carveout == 1) { continue; }
+          if (hasPdl) { args->flags["PDL"] = to_string(pdl); }
+          args->flags["CARVEOUT"] = to_string(carveout);
+          double cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using PDL=%u, CARVEOUT=%u is %6.1f\n", fft.spec().c_str(), pdl, carveout, cost);
+          if (pdl == current_pdl && carveout == current_carveout) current_cost = cost;
+          if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_pdl = pdl; best_carveout = carveout; }
+        }
       }
-      log("Best PDL is %u.  Default PDL is 0.\n", best_pdl);
-      configsUpdate(current_cost, best_cost, 0.003, "PDL", best_pdl, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["PDL"] = to_string(best_pdl);
+      log("Best PDL is %u, CARVEOUT %u.  Default PDL is 0, CARVEOUT 0.\n", best_pdl, best_carveout);
+      if (best_pdl != current_pdl) configsUpdate(current_cost, best_cost, 0.003, "PDL", best_pdl, newConfigKeyVals, suggestedConfigKeyVals);
+      if (best_carveout != current_carveout) configsUpdate(current_cost, best_cost, 0.003, "CARVEOUT", best_carveout, newConfigKeyVals, suggestedConfigKeyVals);
+      if (hasPdl) { args->flags["PDL"] = to_string(best_pdl); }
+      args->flags["CARVEOUT"] = to_string(best_carveout);
     }
 
 #endif
@@ -2385,7 +2399,7 @@ Occupancy occupancy(const KernelResources& r, const CudaSmLimits& sm) {
   o.regsPerSM = sm.regsPerSM;
   o.maxBlocks = std::min(sm.maxBlocksPerSM, sm.maxThreadsPerSM / r.threads);
   if (r.sharedBytes) { o.maxBlocks = std::min(o.maxBlocks, sm.sharedPerSM / (r.sharedBytes + sm.reservedSharedPerBlock)); }
-  o.k0 = std::min(sm.regsPerSM / ((r.regs * 32 + 255) / 256 * 256 * o.warps), o.maxBlocks);
+  o.k0 = cudaBlocksPerSM(r, sm);
   return o;
 }
 #else
@@ -2753,7 +2767,8 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   }
 
   // The best one depends on the FFT:  on an RTX 5080 3 was 1 to 2% faster than 0 for 4:512:6:512, and 1.5% slower for 1:512:7:512
-  search("L1CUDA", 0, {0, 1, 3}, nullptr, false);
+  // With a CARVEOUT it has no effect (see the Gpu constructor).
+  if (!args->value("CARVEOUT", 0)) { search("L1CUDA", 0, {0, 1, 3}, nullptr, false); }
   if (retune.contains("WMUL") && !args->usedOnCommandLine("WMUL")) {
     int const without = args->value("WMUL", 2), current = lineValue("WMUL").value_or(without), best = bestWmul(e.fft, quick);
     // An entry that was just timed has it already.  Widths of 1K and 4K run with at most 2 and 1.

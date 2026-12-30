@@ -56,6 +56,8 @@ public:
   }
 
   [[nodiscard]] bool isLoaded() const { return bool(kernel); }
+  // The workgroups of a run.  Only for a loaded kernel
+  [[nodiscard]] u32 numGroups() const { return groupSize ? u32(workSizeX / groupSize * workSizeY) : 0; }
   [[nodiscard]] cl_kernel handle() const { return kernel.get(); }
   [[nodiscard]] const TimeInfo* getTimeInfo() const { return timeInfo; }
 

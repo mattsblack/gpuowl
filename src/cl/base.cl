@@ -1243,7 +1243,14 @@ void barsync(const u32 numWG, const u32 WG) {
 // with the beginning of the next kernel.  This requires a special launch kernel command that is only available in CUDA 12.0 and later.
 // These routines let us take advantage of this CUDA feature.  These routines do nothing in OpenCL.
 
-// Switched on per run with -use PDL=1. The CUDA shim launches a kernel with
+// PDL=1 lets the next kernel start when every group of this one is about to write its results, PDL=2 when every group of this one has
+// started. The next kernel's groups then move into the places that empty while this kernel's last groups run, and its launch is out of
+// the way by the time its wait ends. On a GPU with many SMs a kernel is only 1.5 to 4 rounds of groups per SM, so its start and end are a
+// good part of its time.
+// No kernel reads global data before the previous one has completed. As each one waits for the one before it, all older ones have
+// completed too. PDL=2 has every fftMiddleIn wait, so that it can start early: with PDL=1 only the one of an FFT with one number type
+// does, and an iteration of the others has an ordinary launch where the next number type begins.
+// Switched on per run with -use PDL=1 or 2. The CUDA shim launches a kernel with
 // programmatic stream serialization exactly when its compiled code contains
 // the wait below (it reads the PTX), so a kernel that never waits is never
 // allowed to start early. Off, both routines compile to nothing and every
@@ -1253,7 +1260,7 @@ void barsync(const u32 numWG, const u32 WG) {
 #endif
 
 void dependentLaunch() {
-#if CUDA_BACKEND && HAS_PTX >= 900 && PDL
+#if CUDA_BACKEND && HAS_PTX >= 900 && PDL == 1
   __asm volatile("griddepcontrol.launch_dependents;");    // same as cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
@@ -1265,6 +1272,10 @@ void dependentLaunchWait() {
   // Read no global data before the wait, not even data written two or more kernels back: carryFused reading its first half
   // early gave Gerbicz errors on an RTX 5080 (types 1 and 2).
   __asm volatile("griddepcontrol.wait;" ::: "memory");     // same as cudaGridDependencySynchronize();
+#if PDL == 2
+  // After the wait, so that the next kernel's groups start only once the kernel before this one has completed
+  __asm volatile("griddepcontrol.launch_dependents;");
+#endif
 #endif
 }
 

@@ -220,8 +220,24 @@ struct CudaSmLimits {
   int sharedPerSM;
   int reservedSharedPerBlock;
   int maxPersistingL2;          // bytes, 0 if the device has no persisting L2 (before sm_80)
+  int numSMs;
 };
 CudaSmLimits cudaSmLimits();
+
+// The most blocks of a kernel an SM holds at once, by its registers, shared memory, and the block and thread limits
+int cudaBlocksPerSM(const KernelResources& r, const CudaSmLimits& sm);
+
+// Split of the SM's unified L1 / shared memory:  0 = the driver's choice, 1 = for each kernel the shared memory its blocks need (at the
+// occupancy its registers allow), 2..100 = this percentage of the largest shared memory size, the same for every kernel.  The SMs must
+// drain before the split can change, so kernels with different splits can't overlap (PDL, MULTI_Q).
+void cudaSetCarveout(int setting);
+
+// Give a queue that has not been used yet the highest stream priority.  False if the device has no priorities.
+bool cudaSetQueuePriority(cl_command_queue q);
+
+// Put a queue's kernels in a memory synchronization domain of their own (sm_90 and up), modulo the number of domains the device has.
+// Returns that number, 1 if there is nothing to separate.
+int cudaSetSyncDomain(cl_command_queue q, int domain);
 #endif
 
 

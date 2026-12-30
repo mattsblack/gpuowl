@@ -427,6 +427,7 @@ public:
     double usPerCall;
     KernelResources res;
     bool defaultCap;      // AMD: without a REGxxxx value the kernel gets a cap of its own (see amdRegisterOption), not the compiler's default
+    u32 groups;           // Workgroups per run
   };
   // The REGxxxx keys of this FFT, each with the main kernel it limits, for the kernels that have run (e.g. in timePRP)
   [[nodiscard]] vector<RegTunable> regTunables();
@@ -444,6 +445,10 @@ public:
   bool doCheck(u32 blockSize);
 
   void logTimeKernels();
+#ifdef CUDA_BACKEND
+  void logSmFit();
+  bool smFitLogged{false};
+#endif
 
   Words readAndCompress(Buffer<Word>& buf);
   vector<u32> readCheck();

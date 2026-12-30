@@ -590,7 +590,10 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "L1CUDA",
                               "L2PERSIST",              // CUDA: bitmask of buffers to mark for persisting L2 (1=buf1, 2=trig, 4=carryShuttle)
                               "L2PERSISTPCT",           // CUDA: % (0-100) of device's max persisting L2 cache size to reserve, default 100
-                              "PDL",                    // CUDA, sm_90+: programmatic dependent launch
+                              "CARVEOUT",               // CUDA: split of the SM's L1 / shared memory, 1 = to fit each kernel, 2-100 = % shared (see cudaSetCarveout)
+                              "PDL",                    // CUDA, sm_90+: programmatic dependent launch, 1 = late, 2 = early trigger (see base.cl)
+                              "Q_PRIORITY",             // CUDA, MULTI_Q: 1 = the auxiliary queue (GF61) goes first, 2 = the main queue does
+                              "SYNC_DOMAINS",           // CUDA, sm_90+, MULTI_Q: 1 = each queue's fences and flushes wait only for its own writes
                               "PTX_VERSION",            // CUDA, undocumented: relabel the PTX for an older driver's JIT (see clwrap_cuda.cpp)
                               "SMEM_SPILL"              // CUDA, sm_75+: register limits spill to shared memory
                             };
@@ -660,16 +663,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "CERT_GEC",
                               "LL_JACOBI"
                             });
-    if (k == "TRY_LDS_CARVEOUT") {
-      // Not a -use key: the CUDA build reads it from the environment (clwrap_cuda.cpp)
-#if CUDA_BACKEND
-      log("Warning: TRY_LDS_CARVEOUT is not a -use key; set it as an environment variable instead\n");
-#elif defined(METAL_BACKEND)
-      log("Warning: TRY_LDS_CARVEOUT is not a -use key; it is an environment variable of the CUDA build, and has no effect in this Metal build\n");
-#else
-      log("Warning: TRY_LDS_CARVEOUT is not a -use key; it is an environment variable of the CUDA build, and has no effect in this OpenCL build\n");
-#endif
-    } else if (!isValid) {
+    if (!isValid) {
       log("Warning: unrecognized -use key '%s'\n", k.c_str());
     }
     if (k == "TABMUL_CHAIN" && v != "1") {
@@ -898,6 +892,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // Keys that only the host reads (and deprecated keys that nothing reads) are not defines either, so that changing them does not
   // recompile the kernels.  PTX_VERSION stays: the CUDA build reads it back from the build options (see clwrap_cuda.cpp).
   initializer_list<string> const hostOnlyKeys = {"GRAPHS", "GRAPH_BATCH", "L1CUDA", "L2PERSIST", "L2PERSISTPCT", "SLEEP_WAIT",
+                                                 "CARVEOUT", "Q_PRIORITY", "SYNC_DOMAINS",
                                                  "SMEM_SPILL", "PM1_JACOBI", "CERT_GEC", "LL_JACOBI", "TUNE_EXP", "BIGLIT",
                                                  "NONTEMPORAL", "PRPPM1", "PRPPM1_B1", "PRPPM1_B2"};
   std::erase_if(config, [&](const auto& kv) {
@@ -1362,10 +1357,10 @@ vector<Gpu::RegTunable> Gpu::regTunables() {
     const TimeInfo* t = kernel->getTimeInfo();
     if (!kernel->isLoaded() || !t->n) { continue; }
 #ifdef CUDA_BACKEND
-    ret.push_back({regKey(which), t->name, t->times[2] * 1e-3 / t->n, cudaKernelResources(kernel->handle()), false});
+    ret.push_back({regKey(which), t->name, t->times[2] * 1e-3 / t->n, cudaKernelResources(kernel->handle()), false, kernel->numGroups()});
 #else
     ret.push_back({regKey(which), t->name, t->times[2] * 1e-3 / t->n, amdKernelResources(kernel->handle(), shared.context->deviceId()),
-                   !amdRegisterOption(which, 0).empty()});
+                   !amdRegisterOption(which, 0).empty(), kernel->numGroups()});
 #endif
   }
   return ret;
@@ -1786,13 +1781,33 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
     for (size_t i = 0; i <= auxQueues.size(); ++i) { zeroQueues.push_back(Queue{*shared.context, args.profile, true}); }
   }
 
+#if CUDA_BACKEND
+  // Q_PRIORITY:  with MULTI_Q the queues' kernels compete for the SMs, so the data of all number types is in the L2 cache at once.  With
+  // a priority one queue's groups always go first and the other queue only gets the places they leave empty (at the end of each kernel).
+  // Before anything else uses the queues:  the main queue gets a new stream, so what is queued so far must be done.
+  if (u32 const priority = args.value("Q_PRIORITY", 0); priority && !auxQueues.empty()) {
+    queue.finish();
+    if (!cudaSetQueuePriority(priority == 1 ? auxQueues[0].get() : queue.get())) { log("Q_PRIORITY: this GPU has no stream priorities\n"); }
+  }
+
+  // SYNC_DOMAINS:  the end of a kernel, and carryFused's fences, wait for the memory writes of every kernel running in the same domain.
+  // The queues only depend on each other through events, which order the domains too.
+  if (args.value("SYNC_DOMAINS", 0) && !auxQueues.empty()) {
+    int domains = 1;
+    for (size_t i = 0; i < auxQueues.size(); ++i) { domains = cudaSetSyncDomain(auxQueues[i].get(), int(i) + 1); }
+    if (domains <= 1) { log("SYNC_DOMAINS: this GPU has a single memory synchronization domain\n"); }
+  }
+#endif
+
   // Set flag indicating we're going to use CUDA graphs.
   use_graphs = graph_square[0].isSupported(shared.context->deviceId()) && graphs;
 
   // Set L1 cache configuration.  Really we should only do this once rather than once per worker.
   // However, the current way PRPLL is organized would then make this option hard to tune.
 #if CUDA_BACKEND
-    cudaSetL1Config(args.value("L1CUDA", 0));
+    // CARVEOUT sets the same split per kernel, and the context-wide preference would get in its way
+    cudaSetL1Config(args.value("CARVEOUT", 0) ? 0 : args.value("L1CUDA", 0));
+    cudaSetCarveout(args.value("CARVEOUT", 0));
 
     // Optionally mark some "hot" buffers for persisting L2 treatment (Volta+, needs CUDA_VERSION >= 11000).
     // Bitmask: 1=buf1 (the hot middle/tail buffer), 2=trig tables, 4=carryShuttle (bufCarry+bufReady).
@@ -2749,6 +2764,27 @@ bool Gpu::doCheck(u32 blockSize) {
   return isEqual(bufCheck, bufAux);
 }
 
+#ifdef CUDA_BACKEND
+// How the main kernels' groups fit the GPU's SMs:  an SM holds only so many groups at once, so a kernel runs in rounds.  While its last
+// groups run the other places are empty.  With few rounds (a GPU with many SMs) that is a large part of the kernel's time, which
+// overlapping it with other kernels (PDL=2, MULTI_Q) or smaller groups (TAIL_KERNELS, WMUL, TILE32, TILE64) can win back.
+void Gpu::logSmFit() {
+  CudaSmLimits const sm = cudaSmLimits();
+  string s;
+  for (const RegTunable& t : regTunables()) {
+    int const blocks = cudaBlocksPerSM(t.res, sm);
+    if (!blocks || !sm.numSMs) { continue; }
+    double const rounds = double(t.groups) / (double(sm.numSMs) * blocks);
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s %-18s : %5u groups of %4d, %2d per SM (%3d regs, %5.1f KB shared) = %5.2f rounds\n",
+             logContext().c_str(), t.kernelName.c_str(), t.groups, t.res.threads, blocks, t.res.regs,
+             blocks * (t.res.sharedBytes + sm.reservedSharedPerBlock) / 1024.0, rounds);
+    s += buf;
+  }
+  if (!s.empty()) { log("Groups on %d SMs:\n%s", sm.numSMs, s.c_str()); }
+}
+#endif
+
 void Gpu::logTimeKernels() {
   auto prof = profile.get();
   u64 total = 0;
@@ -2773,6 +2809,9 @@ void Gpu::logTimeKernels() {
     s += buf;
   }
   log("%s", s.c_str());
+#ifdef CUDA_BACKEND
+  if (!smFitLogged) { smFitLogged = true; logSmFit(); }
+#endif
   // log("Total time %.3fs\n", total * 1e-9);
   profile.reset();
 }
