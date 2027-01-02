@@ -49,7 +49,7 @@ jobs:
         # ("dubious ownership": owned by another user), git describe fails and the version is "unknown"
         git config --global --add safe.directory /workspace
 
-        make STATIC_RUNTIME=1 -j "$(nproc)"
+        make LTO=1 STATIC_RUNTIME=1 -j "$(nproc)"
         cd build-release
         rm -f -- *.o
         ./prpll -h
@@ -108,7 +108,7 @@ jobs:
         # ("dubious ownership": owned by another user), git describe fails and the version is "unknown"
         git config --global --add safe.directory /workspace
 
-        make CUDA=1 STATIC_RUNTIME=1 STATIC_CUDA=${{ matrix.cuda != '10.2' && '1' || '0' }} -j "$(nproc)"
+        make CUDA=1 LTO=1 STATIC_RUNTIME=1 STATIC_CUDA=${{ matrix.cuda != '10.2' && '1' || '0' }} -j "$(nproc)"
         cd build-cuda
         rm -f -- *.o
         if [[ "${{ matrix.cuda }}" == "10.2" ]]; then
@@ -214,7 +214,7 @@ jobs:
     - name: Script
       run: |
         $CXX --version
-        make METAL=1 -j "$(sysctl -n hw.ncpu)"
+        make METAL=1 LTO=1 -j "$(sysctl -n hw.ncpu)"
         cd build-metal
         rm -f -- *.o
         ./prpll -h

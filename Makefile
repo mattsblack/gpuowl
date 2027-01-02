@@ -9,6 +9,7 @@ CUDA = 0
 METAL = 0
 STATIC_RUNTIME = 0
 STATIC_CUDA = 0
+LTO = 0
 
 # CUDA builds find NVRTC and the PTX compiler in /usr/local/cuda.  To use NVIDIA's separate redistributable archives instead
 # (each has include/ and lib/), name them, e.g.
@@ -87,6 +88,10 @@ CXXFLAGS = -g -Og $(COMMON_FLAGS)
 else
 
 CXXFLAGS = -O3 -DNDEBUG $(COMMON_FLAGS)
+
+ifeq ($(LTO), 1)
+ CXXFLAGS += -flto
+endif
 
 endif
 
